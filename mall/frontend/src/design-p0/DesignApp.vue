@@ -86,6 +86,15 @@ const catalogPositions = new Map<string, { href: string; top: number }>()
 let scrollOnReturn: { href: string; top: number } | undefined
 const listResult = shallowRef<ProductPage>()
 const activeProduct = shallowRef<Product>()
+const defaultPageTitle = document.title
+watch([route, activeProduct, currentPublicShop], () => {
+  if (route.value.kind !== 'shop') {
+    document.title = defaultPageTitle
+    return
+  }
+  const title = route.value.id && activeProduct.value?.id === route.value.id ? activeProduct.value.name : currentPublicShop.value?.name
+  document.title = title || '星河商城'
+}, { immediate: true })
 const loading = shallowRef(true)
 const readError = shallowRef('')
 const missing = shallowRef(false)

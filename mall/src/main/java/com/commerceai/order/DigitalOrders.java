@@ -24,21 +24,26 @@ import static com.commerceai.order.DigitalShopSettings.bad;
 
 @Service
 class DigitalOrders {
+    private static final java.time.format.DateTimeFormatter PAYMENT_TIME = java.time.format.DateTimeFormatter
+            .ofPattern("yyyy-MM-dd HH:mm:ss").withZone(PaymentReceipts.RECEIPT_ZONE);
+
     private final DigitalOrderStore store;
     private final JdbcTemplate jdbc;
     private final DigitalShopSettings settings;
     private final CartService cart;
+    private final FixedPaymentQr paymentQr;
     private final JsonMapper json;
     private final ApplicationEventPublisher events;
 
     DigitalOrders(DigitalOrderStore store, JdbcTemplate jdbc, DigitalShopSettings settings, CartService cart, JsonMapper json,
-                  ApplicationEventPublisher events) {
+                  ApplicationEventPublisher events, FixedPaymentQr paymentQr) {
         this.store = store;
         this.jdbc = jdbc;
         this.settings = settings;
         this.cart = cart;
         this.json = json;
         this.events = events;
+        this.paymentQr = paymentQr;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -70,7 +75,8 @@ class DigitalOrders {
             return buyerView(existing);
         }
 
-        if (settings.get(shopId).qr(channel) == null) throw conflict("店铺尚未启用该付款方式");
+        boolean fixed = paymentQr.configured(shopId);
+        if (fixed && input.quantity() != 1) throw bad("定额支付每笔限购一件");
         var product = jdbc.query("""
                 SELECT name, stock, usage_guide FROM product
                 WHERE tenant_id = ? AND id = ? AND published = TRUE AND product_type = 'digital' FOR UPDATE
@@ -88,6 +94,10 @@ class DigitalOrders {
         if (input.confirmedPrice() != null && input.confirmedPrice() != variant.price())
             throw conflict("商品价格已变化，请刷新后重新确认");
         if ("direct_recharge".equals(variant.kind()) && quantity != 1) throw bad("每笔直充订单只能使用一个接收账号");
+        long total = (long) variant.price() * quantity;
+        String qrId = fixed ? paymentQr.pick(shopId, channel, productId, variantId, total, null, true) : null;
+        String legacyQr = fixed ? null : settings.get(shopId).qr(channel);
+        if (fixed ? qrId == null : legacyQr == null) throw conflict("该规格暂无可用的付款方式，请联系店主");
         var fields = DigitalProductFields.fields(variant.buyerFields());
         var buyersInput = inputs(input.buyerInputs(), fields);
         var snapshot = new DigitalOrderStore.Snapshot(product.usageGuide(), variant.code(), variant.race(),
@@ -95,16 +105,57 @@ class DigitalOrders {
         String number = UUID.randomUUID().toString();
         jdbc.update("""
                 INSERT INTO mall_order (number, customer_id, shop_id, request_id, status, order_type, total_cents, phone,
-                    buyer_phone, guest_query_token_hash, payment_channel, buyer_inputs_json, delivery_mode, delivery_kind, digital_snapshot)
-                VALUES (?, ?, ?, ?, 'unpaid', 'digital', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, number, customer, shopId, request, (long) variant.price() * quantity, phone, phone, guestHash, channel,
-                json.writeValueAsString(buyersInput), variant.mode(), variant.kind(), json.writeValueAsString(snapshot));
+                    buyer_phone, guest_query_token_hash, payment_channel, buyer_inputs_json, delivery_mode, delivery_kind, digital_snapshot,
+                    legacy_qr_url)
+                VALUES (?, ?, ?, ?, 'unpaid', 'digital', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, number, customer, shopId, request, total, phone, phone, guestHash, channel,
+                json.writeValueAsString(buyersInput), variant.mode(), variant.kind(), json.writeValueAsString(snapshot), legacyQr);
+        if (fixed) paymentQr.assign(number, qrId);
         jdbc.update("""
                 INSERT INTO mall_order_line (order_number, line_number, product_id, variant_id, shop_name,
                     item_name, variant_name, price_cents, quantity) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """, number, productId, variantId, shopName, product.name(), variant.name(), variant.price(), quantity);
         store.reduceStock(shopId, productId, variantId, quantity);
         return buyerView(store.lock(shopId, number));
+    }
+
+    DigitalShopSettings.PublicInfo paymentAvailability(String shop, String product, String variant) {
+        var settingsForShop = settings.get(shop);
+        if (!paymentQr.configured(shop)) {
+            return new DigitalShopSettings.PublicInfo(settingsForShop.wechatQrUrl() != null,
+                    settingsForShop.alipayQrUrl() != null, null, null, settingsForShop.paymentNotice(), settingsForShop.contactWechat(), false);
+        }
+        var price = jdbc.queryForList("""
+                SELECT v.price_cents FROM product p JOIN product_variant v ON v.product_id = p.id
+                WHERE p.tenant_id = ? AND p.id = ? AND v.id = ? AND p.published = TRUE AND p.product_type = 'digital'
+                    AND p.stock > 0 AND v.stock > 0
+                """, Long.class, shop, product, variant).stream().findFirst().orElse(null);
+        boolean wechat = price != null && paymentQr.pick(shop, "wechat_qr", product, variant, price, null, false) != null;
+        boolean alipay = price != null && paymentQr.pick(shop, "alipay_qr", product, variant, price, null, false) != null;
+        return new DigitalShopSettings.PublicInfo(wechat, alipay, null, null, settingsForShop.paymentNotice(), settingsForShop.contactWechat(), true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    BuyerView switchQr(String number, String customer, String token, SwitchPayment input) {
+        var order = store.lockByNumber(number);
+        authorize(order, customer, token);
+        if (!"unpaid".equals(order.status()) || order.paymentQrId() == null) throw conflict("此订单无法换码，请联系店主");
+        if (!paymentDeadline(order).isAfter(Instant.now())) throw conflict("付款时间已到，请刷新订单状态");
+        if (!input.noDebit()) throw bad("请先确认账单没有扣款");
+        if (!order.paymentQrId().equals(input.qrId())) return buyerView(order);
+        if (paymentQr.debitReported(number)) throw conflict("请先联系店主核对扣款");
+        String replacement = paymentQr.pick(order.shop(), order.channel(), order.product(), order.variant(),
+                order.totalCents(), number, true);
+        if (replacement == null) throw conflict("暂时没有同金额备用码，请联系店主");
+        paymentQr.assign(number, replacement);
+        return buyerView(store.lock(order.shop(), number));
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    void reportQr(String number, String customer, String token, PaymentIssue input) {
+        var order = store.lockByNumber(number);
+        authorize(order, customer, token);
+        paymentQr.report(order, input.qrId(), input.reason());
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -117,11 +168,15 @@ class DigitalOrders {
                     UPDATE mall_order SET status = 'paid_pending_confirm', buyer_marked_paid_at = CURRENT_TIMESTAMP(6)
                     WHERE number = ?
                     """, number);
+            order = store.lock(order.shop(), number);
             String description = order.item() + " / " + order.variantName() + " × " + order.quantity()
                     + "\n应付金额：" + java.math.BigDecimal.valueOf(order.totalCents(), 2).toPlainString()
-                    + " 元\n买家手机号：" + order.phone();
+                    + " 元\n买家手机号：" + order.phone().replaceFirst("(\\d{3})\\d{4}(\\d{4})", "$1****$2")
+                    + "\n渠道：" + ("alipay_qr".equals(order.channel()) ? "支付宝" : "微信")
+                    + "\n收款码：" + Objects.toString(order.paymentQrLabel(), "旧版收款码")
+                    + "\n买家报付款时间（北京时间）：" + PAYMENT_TIME.format(order.markedAt())
+                    + "\n请在支付宝账单核对实际到账，打开商城登记。";
             events.publishEvent(new MerchantNotifyService.PaymentMarked(order.shop(), number, description));
-            order = store.lock(order.shop(), number);
         }
         return buyerView(order);
     }
@@ -165,15 +220,23 @@ class DigitalOrders {
 
     private BuyerView buyerView(DigitalOrderStore.Row order) {
         var payment = settings.get(order.shop());
-        return view(order, "unpaid".equals(order.status()) ? payment.qr(order.channel()) : null,
-                payment.paymentNotice(), payment.contactWechat(), true);
+        String qr = null;
+        boolean debitReported = order.paymentQrId() != null && "unpaid".equals(order.status()) && paymentQr.debitReported(order.number());
+        if ("unpaid".equals(order.status()) && !debitReported && paymentDeadline(order).isAfter(Instant.now())) {
+            qr = order.paymentQrId() == null ? order.legacyQrUrl() : paymentQr.buyerImage(order.shop(), order.paymentQrId());
+        }
+        return view(order, qr, payment.paymentNotice(), payment.contactWechat(), true, debitReported);
+    }
+
+    private static Instant paymentDeadline(DigitalOrderStore.Row order) {
+        return order.createdAt().plus(java.time.Duration.ofMinutes(30));
     }
 
     private BuyerView buyerSummary(DigitalOrderStore.Row order) {
-        return view(order, null, null, null, false);
+        return view(order, null, null, null, false, false);
     }
 
-    private static BuyerView view(DigitalOrderStore.Row order, String qr, String notice, String contact, boolean detail) {
+    private static BuyerView view(DigitalOrderStore.Row order, String qr, String notice, String contact, boolean detail, boolean debitReported) {
         boolean delivered = detail && "delivered".equals(order.status());
         var recipient = delivered && "direct_recharge".equals(order.kind()) ? order.snapshot().fields().stream()
                 .filter(DigitalProductFields.BuyerField::required).map(field -> order.inputs().get(field.name()))
@@ -182,7 +245,7 @@ class DigitalOrders {
                 order.quantity(), order.totalCents(), order.status(), order.channel(), order.kind(), qr, notice, contact,
                 delivered && "card_secret".equals(order.kind()) ? order.secret() : null, delivered ? order.note() : null,
                 detail ? order.snapshot().usageGuide() : null, recipient, order.createdAt(), order.markedAt(),
-                order.confirmedAt(), order.deliveredAt());
+                order.confirmedAt(), order.deliveredAt(), detail ? order.paymentQrId() : null, debitReported, paymentDeadline(order));
     }
 
     static MerchantView merchantView(DigitalOrderStore.Row order, boolean detail) {
@@ -191,7 +254,7 @@ class DigitalOrders {
                 detail ? order.inputs() : Map.of(), detail ? order.secret() : null, detail ? order.note() : null,
                 order.createdAt(), order.markedAt(), order.confirmedAt(), order.deliveredAt(), order.verifiedBy(),
                 detail ? order.verificationNote() : null, order.requestNo(), order.tradeNo(), order.cost(), order.upstreamStatus(),
-                order.upstreamError(), order.resolvedBy(), detail ? order.resolutionNote() : null);
+                order.upstreamError(), order.resolvedBy(), detail ? order.resolutionNote() : null, order.paymentQrLabel());
     }
 
     private static void authorize(DigitalOrderStore.Row order, String customer, String token) {
@@ -248,17 +311,20 @@ class DigitalOrders {
         @Override public String toString() { return "DigitalPlace[requestId=" + requestId + "]"; }
     }
 
+    record SwitchPayment(String qrId, boolean noDebit) {}
+    record PaymentIssue(String qrId, String reason) {}
+
     record BuyerView(String number, String shopId, String shopName, String productId, String itemName, String variantName,
                      int quantity, long totalCents, String status, String paymentChannel, String deliveryKind, String qrUrl,
                      String paymentNotice, String contactWechat, String deliverySecret, String deliveryNote, String usageGuide,
-                     String maskedRecipient, Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt) {}
+                     String maskedRecipient, Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt, String paymentQrId, boolean paymentReviewRequired, Instant paymentExpiresAt) {}
 
     record MerchantView(String number, String shopId, String productId, String itemName, String variantName,
                         int quantity, long totalCents, String status, String paymentChannel, String buyerPhone, String deliveryMode,
                         String deliveryKind, Map<String, String> buyerInputs, String deliverySecret, String deliveryNote,
                         Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt,
                         String verifiedBy, String verificationNote, String upstreamRequestNo, String upstreamTradeNo,
-                        Long upstreamCostCents, String upstreamStatus, String upstreamError, String resolvedBy, String resolutionNote) {}
+                        Long upstreamCostCents, String upstreamStatus, String upstreamError, String resolvedBy, String resolutionNote, String paymentQrLabel) {}
 
     private record CatalogProduct(String name, int stock, String usageGuide) {}
     private record CatalogVariant(String name, int stock, int price, String mode, String kind, String code, String race,

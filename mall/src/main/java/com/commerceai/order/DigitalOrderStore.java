@@ -15,8 +15,9 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 class DigitalOrderStore {
     private static final String ORDERS = """
-            SELECT o.*, i.shop_name, i.product_id, i.variant_id, i.item_name, i.variant_name, i.quantity
+            SELECT o.*, q.label AS payment_qr_label, i.shop_name, i.product_id, i.variant_id, i.item_name, i.variant_name, i.quantity
             FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
+            LEFT JOIN shop_payment_qr q ON q.id = o.payment_qr_id AND q.shop_id = o.shop_id
             WHERE o.order_type = 'digital'
             """;
     private static final TypeReference<Map<String, String>> INPUTS = new TypeReference<>() {};
@@ -31,12 +32,12 @@ class DigitalOrderStore {
     }
 
     Row lock(String shop, String number) {
-        return orders("AND o.shop_id = ? AND o.number = ? FOR UPDATE", shop, number).stream()
+        return orders("AND o.shop_id = ? AND o.number = ? FOR UPDATE OF o", shop, number).stream()
                 .findFirst().orElseThrow(DigitalOrders::notFound);
     }
 
     Row lockByNumber(String number) {
-        return orders("AND o.number = ? FOR UPDATE", number).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        return orders("AND o.number = ? FOR UPDATE OF o", number).stream().findFirst().orElseThrow(DigitalOrders::notFound);
     }
 
     List<Row> orders(String scope, Object... args) {
@@ -58,7 +59,8 @@ class DigitalOrderStore {
                 row.getString("upstream_request_no"), row.getString("upstream_trade_no"),
                 row.getObject("upstream_cost_cents", Long.class), row.getString("upstream_status"),
                 row.getString("upstream_error"), instant(row, "upstream_next_check_at"), row.getString("upstream_resolved_by"),
-                instant(row, "upstream_resolved_at"), row.getString("upstream_resolution_note"));
+                instant(row, "upstream_resolved_at"), row.getString("upstream_resolution_note"),
+                row.getString("payment_qr_id"), row.getString("payment_qr_label"), row.getString("legacy_qr_url"));
     }
 
     private static Instant instant(ResultSet row, String column) throws SQLException {
@@ -101,5 +103,5 @@ class DigitalOrderStore {
                String secret, String note, Instant createdAt, Instant markedAt, Instant confirmedAt, Instant deliveredAt,
                String verifiedBy, String verificationNote, String upstreamAccount, String requestNo, String tradeNo,
                Long cost, String upstreamStatus, String upstreamError, Instant nextCheckAt, String resolvedBy,
-               Instant resolvedAt, String resolutionNote) {}
+               Instant resolvedAt, String resolutionNote, String paymentQrId, String paymentQrLabel, String legacyQrUrl) {}
 }

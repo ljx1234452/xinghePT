@@ -3,6 +3,7 @@ package com.commerceai.order;
 import com.commerceai.security.MerchantIdentity;
 import com.commerceai.upstream.AiviphaoClient;
 import jakarta.servlet.http.HttpServletRequest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
@@ -28,15 +29,107 @@ class MerchantDigitalController {
     private final MerchantNotifyService notify;
     private final AiviphaoClient upstream;
     private final LocalCardInventory cards;
+    private final FixedPaymentQr qr;
+    private final PaymentReceipts receipts;
+    private final PaymentReceiptOcrService receiptOcr;
+    private final UpstreamScheduler scheduler;
 
     MerchantDigitalController(DigitalOrders orders, DigitalFulfillment fulfillment, DigitalShopSettings settings,
-                              MerchantNotifyService notify, AiviphaoClient upstream, LocalCardInventory cards) {
+                              MerchantNotifyService notify, AiviphaoClient upstream, LocalCardInventory cards,
+                              FixedPaymentQr qr, PaymentReceipts receipts, UpstreamScheduler scheduler, PaymentReceiptOcrService receiptOcr) {
         this.orders = orders;
         this.fulfillment = fulfillment;
         this.settings = settings;
         this.notify = notify;
         this.upstream = upstream;
         this.cards = cards;
+        this.qr = qr;
+        this.receipts = receipts;
+        this.receiptOcr = receiptOcr;
+        this.scheduler = scheduler;
+    }
+
+    @GetMapping("/api/merchant/payment-qrs")
+    ResponseEntity<List<FixedPaymentQr.Summary>> paymentCodes(HttpServletRequest request) {
+        return noStore(qr.list(shop(request)));
+    }
+
+    @PostMapping("/api/merchant/payment-qrs")
+    ResponseEntity<Map<String, String>> createPaymentCode(HttpServletRequest request, @RequestBody FixedPaymentQr.Create input) {
+        var identity = MerchantIdentity.require(request);
+        return noStore(Map.of("id", qr.create(identity.tenantId(), identity.username(), input)));
+    }
+
+    @GetMapping("/api/merchant/payment-qrs/{id}/image")
+    ResponseEntity<Map<String, String>> paymentCodeImage(HttpServletRequest request, @PathVariable String id) {
+        return noStore(Map.of("url", qr.image(shop(request), id).url()));
+    }
+
+    @PostMapping("/api/merchant/payment-qrs/{id}/verify")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void verifyPaymentCode(HttpServletRequest request, @PathVariable String id) {
+        var identity = MerchantIdentity.require(request);
+        qr.verify(identity.tenantId(), id, identity.username());
+    }
+
+    @PostMapping("/api/merchant/payment-qrs/{id}/deactivate")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void deactivatePaymentCode(HttpServletRequest request, @PathVariable String id, @RequestParam boolean revoke) {
+        var identity = MerchantIdentity.require(request);
+        qr.deactivate(identity.tenantId(), id, revoke, identity.username());
+    }
+
+    @GetMapping("/api/merchant/digital-orders/{number}/payment-review")
+    ResponseEntity<PaymentReceipts.Review> paymentReview(HttpServletRequest request, @PathVariable String number) {
+        return noStore(receipts.review(shop(request), number));
+    }
+
+    @PostMapping("/api/merchant/digital-orders/{number}/parse-receipt-image")
+    ResponseEntity<ParsedReceipt> parseReceipt(HttpServletRequest request, @PathVariable String number,
+            @RequestBody ParseReceipt input) {
+        var order = receipts.findOrder(shop(request), number);
+        var proof = ReceiptProof.read(input.imageUrl());
+        if (receipts.proofExists(order.shop(), proof.hash())) {
+            return noStore(new ParsedReceipt(List.of(), true, "这张收款截图已登记，请换用单笔账单截图"));
+        }
+        var result = receiptOcr.parse(proof);
+        var entries = result.entries().stream().map(entry -> {
+            List<String> warnings = new ArrayList<>();
+            if (entry.receivedAt() == null) warnings.add("截图缺少完整到账日期或秒数，请按账单填写");
+            if (entry.receivedCents() == null) warnings.add("实收金额不清楚，请按账单填写");
+            else if (entry.receivedCents() != order.totalCents()) warnings.add("截图金额与本单应收不同，请核对");
+            if (entry.channel() == null) warnings.add("未读到收款渠道，请核对");
+            else if (!entry.channel().equals(order.channel())) warnings.add("截图渠道与本单不同，请核对");
+            return new ReceiptCandidate(entry.channel(), entry.receivedAt(), entry.receivedCents(), entry.payerLabel(), warnings);
+        }).toList();
+        return noStore(new ParsedReceipt(entries, false, result.message()));
+    }
+
+    @GetMapping("/api/merchant/digital-orders/{number}/receipts/{receiptKey}/proof")
+    ResponseEntity<Map<String, String>> receiptProof(HttpServletRequest request, @PathVariable String number,
+                                                       @PathVariable String receiptKey) {
+        return noStore(Map.of("imageUrl", receipts.proofImage(shop(request), number, receiptKey)));
+    }
+
+    record ParseReceipt(String imageUrl) {
+        @Override public String toString() { return "ParseReceipt"; }
+    }
+    record ReceiptCandidate(String channel, java.time.LocalDateTime receivedAt, Long receivedCents,
+                            String payerLabel, List<String> warnings) {}
+    record ParsedReceipt(List<ReceiptCandidate> candidates, boolean duplicateProof, String message) {}
+
+    @PostMapping("/api/merchant/digital-orders/{number}/late-payment")
+    ResponseEntity<PaymentReceipts.Review> latePayment(HttpServletRequest request, @PathVariable String number,
+                                                       @RequestBody PaymentReceipts.Evidence input) {
+        var identity = MerchantIdentity.require(request);
+        return noStore(receipts.recordLate(identity.tenantId(), number, input, identity.username()));
+    }
+
+    @PostMapping("/api/merchant/digital-orders/{number}/late-refund")
+    ResponseEntity<PaymentReceipts.Review> lateRefund(HttpServletRequest request, @PathVariable String number,
+                                                      @RequestBody PaymentReceipts.Refund input) {
+        var identity = MerchantIdentity.require(request);
+        return noStore(receipts.recordRefund(identity.tenantId(), number, input, identity.username()));
     }
 
     @GetMapping("/api/merchant/payment-settings")
@@ -81,6 +174,28 @@ class MerchantDigitalController {
         return noStore(upstreamResult(shop(request), () -> upstream.getItem(code)));
     }
 
+    @PostMapping("/api/merchant/upstream/inventory")
+    ResponseEntity<UpstreamInventory> upstreamInventory(HttpServletRequest request,
+                                                        @RequestBody UpstreamInventoryRequest input) {
+        if (input == null || input.code() == null || input.code().isBlank() || input.code().length() > 64) {
+            throw DigitalShopSettings.bad("商品对接码无效");
+        }
+        var data = upstreamResult(shop(request), () -> upstream.inventory(input.code().strip(),
+                input.race() == null ? "" : input.race().strip(),
+                input.sku() == null ? Map.of() : input.sku()));
+        int count = data.path("count").asInt(-1);
+        int deliveryWay = data.path("delivery_way").asInt(-1);
+        String price = data.path("price").asString("");
+        return noStore(new UpstreamInventory(count, deliveryWay, price.isBlank() ? null : price));
+    }
+
+    @PostMapping("/api/merchant/upstream/sync-stock")
+    ResponseEntity<UpstreamScheduler.SyncResult> syncUpstreamStock(HttpServletRequest request) {
+        String shop = shop(request);
+        if (!upstream.availableFor(shop)) throw DigitalOrders.conflict("本店尚未启用上游接口");
+        return noStore(scheduler.syncStockForShop(shop));
+    }
+
     private JsonNode upstreamResult(String shop, java.util.function.Supplier<JsonNode> call) {
         if (!upstream.availableFor(shop)) throw DigitalOrders.conflict("本店尚未启用上游接口");
         try {
@@ -103,7 +218,8 @@ class MerchantDigitalController {
     @PostMapping("/api/merchant/orders/{number}/confirm-and-deliver")
     ResponseEntity<DigitalOrders.MerchantView> confirm(HttpServletRequest request, @PathVariable String number,
                                                        @RequestBody DigitalFulfillment.Confirm input) {
-        return noStore(fulfillment.confirm(shop(request), number, input));
+        var identity = MerchantIdentity.require(request);
+        return noStore(fulfillment.confirm(identity.tenantId(), number, input, identity.username()));
     }
 
     @PostMapping("/api/merchant/orders/{number}/reconcile-upstream")
@@ -149,4 +265,6 @@ class MerchantDigitalController {
     private static String shop(HttpServletRequest request) { return MerchantIdentity.require(request).tenantId(); }
 
     record UpstreamStatus(boolean enabled, boolean connected, String shopName, Long balanceCents, String error) {}
+    record UpstreamInventoryRequest(String code, String race, Map<String, String> sku) {}
+    record UpstreamInventory(int count, int deliveryWay, String price) {}
 }

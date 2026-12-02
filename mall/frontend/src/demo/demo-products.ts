@@ -1,3 +1,4 @@
+import { newRequestId } from '../request-id'
 export type DemoProduct = {
   id: string
   name: string
@@ -159,7 +160,7 @@ export async function loadProducts(): Promise<DemoProduct[]> {
 export async function createProduct(input: DemoProductInput): Promise<DemoProduct> {
   const product: DemoProduct = {
     ...validateInput(input),
-    id: globalThis.crypto?.randomUUID?.() ?? `product-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    id: newRequestId(),
     updatedAt: new Date().toISOString(),
   }
   saveProducts([product, ...readProducts()])

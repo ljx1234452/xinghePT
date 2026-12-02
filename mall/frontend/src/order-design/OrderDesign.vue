@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { newRequestId } from '../request-id'
 /**
  * 纯前端内存态双视角（C 端顾客 / B 端商家）订单闭环交互原型。
  * 内置“场景模拟”工具栏（实时改价、设库存售罄、商品上下架、店铺停用恢复），
@@ -124,7 +125,7 @@ function act(action: OrderAction) {
     if (pending) return '取消申请正在等待商家审批。'
     if (role.value === 'merchant') return cancelOrder(catalog, order, { by: 'merchant', reason: action.reason })
     if (order.status !== 'pending') return '订单状态已变化，请查看最新详情。'
-    order.cancelRequest = { id: crypto.randomUUID(), status: 'pending', reason: action.reason, requestedAt: Date.now() }
+    order.cancelRequest = { id: newRequestId(), status: 'pending', reason: action.reason, requestedAt: Date.now() }
     return
   }
   if (role.value === 'merchant') {

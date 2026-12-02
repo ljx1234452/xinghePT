@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
+import { copyText } from '../copy-text'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
-import { buyerOrder, channelNames, markPaid, message, statusLabels, type BuyerOrder } from './api'
+import { buyerOrder, channelNames, markPaid, message, paymentAction, paymentIssueNames, statusLabels, type BuyerOrder, type PaymentIssue } from './api'
 import './digital.css'
 
 const props = defineProps<{ orderNumber: string; queryToken?: string; initial?: BuyerOrder }>()
@@ -11,7 +12,31 @@ const error = shallowRef('')
 const copyStatus = shallowRef('')
 const busy = shallowRef(false)
 const loading = shallowRef(false)
+const issue = shallowRef<PaymentIssue>('invalid')
+const issueStatus = shallowRef('')
+const imageFailed = shallowRef(false)
+const imageRevision = shallowRef(0)
+const debitReported = shallowRef(false)
+const now = shallowRef(Date.now())
+const wechatBrowser = /MicroMessenger/i.test(navigator.userAgent)
+const remaining = computed(() => {
+  if (!order.value) return 0
+  return Math.max(0, Math.ceil((Date.parse(order.value.paymentExpiresAt) - now.value) / 1000))
+})
+const countdown = computed(() => {
+  const minutes = Math.floor(remaining.value / 60)
+  return String(minutes).padStart(2, '0') + ':' + String(remaining.value % 60).padStart(2, '0')
+})
+const timedOut = computed(() => order.value?.status === 'unpaid' && remaining.value === 0)
+watch(() => order.value?.status === 'unpaid', (unpaid, _previous, onCleanup) => {
+  if (!unpaid) return
+  now.value = Date.now()
+  const timer = window.setInterval(() => { now.value = Date.now() }, 1000)
+  onCleanup(() => window.clearInterval(timer))
+})
+
 const tracking = new Set(['paid_pending_confirm', 'fulfilling', 'reconcile_required', 'delivering'])
+const paymentBlocked = computed(() => debitReported.value || order.value?.paymentReviewRequired)
 const recharge = computed(() => order.value?.deliveryKind === 'direct_recharge')
 const status = computed(() => {
   const value = order.value?.status
@@ -29,7 +54,10 @@ watch(() => [props.orderNumber, props.queryToken] as const, ([number, token], _p
   let inFlight = false
   function schedule() {
     window.clearTimeout(timer)
-    if (!controller.signal.aborted && order.value && tracking.has(order.value.status)) timer = window.setTimeout(load, 5000)
+    if (!controller.signal.aborted && order.value) {
+      if (tracking.has(order.value.status)) timer = window.setTimeout(load, 5000)
+      else if (order.value.status === 'unpaid') timer = window.setTimeout(load, 15000)
+    }
   }
   async function load() {
     if (inFlight || controller.signal.aborted) return
@@ -51,6 +79,9 @@ watch(() => [props.orderNumber, props.queryToken] as const, ([number, token], _p
     }
   }
   onCleanup(() => { ++generation; controller.abort(); window.clearTimeout(timer); refresh = undefined })
+  debitReported.value = false
+  issueStatus.value = ''
+  imageFailed.value = false
   order.value = props.initial
   error.value = ''
   copyStatus.value = ''
@@ -59,6 +90,8 @@ watch(() => [props.orderNumber, props.queryToken] as const, ([number, token], _p
   if (number && !props.initial) refresh()
   else schedule()
 }, { immediate: true })
+
+watch(timedOut, expired => { if (expired) refresh?.() })
 
 async function paid() {
   if (busy.value || !order.value) return
@@ -78,11 +111,44 @@ async function paid() {
   } finally { busy.value = false }
 }
 
-async function copy(value: string) {
+async function resolvePayment(action: 'switch-payment-qr' | 'payment-issue') {
+  const qrId = order.value?.paymentQrId
+  if (busy.value || !qrId) return
+  const switching = action === 'switch-payment-qr'
+  if (switching && (paymentBlocked.value || !window.confirm('请先查看支付账单。确定没有扣款并换码？'))) return
+  const current = generation
+  busy.value = true
+  error.value = issueStatus.value = ''
   try {
-    await navigator.clipboard.writeText(value)
-    copyStatus.value = '已复制'
-  } catch { copyStatus.value = '请长按文字或使用系统复制功能' }
+    const session = props.queryToken ? undefined : await getCustomerSession()
+    if (!props.queryToken && !session) throw new Error('请重新登录')
+    if (switching) {
+      const replacement = await paymentAction<BuyerOrder>(props.orderNumber, action, { qrId, noDebit: true },
+        props.queryToken, session ?? undefined)
+      if (current === generation) {
+        order.value = replacement
+        imageFailed.value = false
+        issueStatus.value = '已换码，请核对金额后付款'
+      }
+    } else {
+      await paymentAction<void>(props.orderNumber, action, { qrId, reason: issue.value }, props.queryToken, session ?? undefined)
+      if (current === generation) {
+        debitReported.value ||= issue.value === 'debited'
+        issueStatus.value = '已记录支付问题。需要帮助时请联系店主。'
+      }
+    }
+  } catch (cause) { if (current === generation) error.value = message(cause) }
+  finally { busy.value = false }
+}
+
+function reloadCode() {
+  imageFailed.value = false
+  imageRevision.value++
+  refresh?.()
+}
+
+async function copy(value: string) {
+  copyStatus.value = await copyText(value) ? '已复制' : '请长按文字或使用系统复制功能'
 }
 </script>
 
@@ -103,9 +169,20 @@ async function copy(value: string) {
 
       <div v-if="order.status === 'unpaid'" class="digital-paybox">
         <h2>{{ channelNames[order.paymentChannel] }}收银台</h2>
-        <img v-if="order.qrUrl" class="digital-qr" :src="order.qrUrl" :alt="channelNames[order.paymentChannel] + '收款码'" />
-        <p v-else class="digital-error">当前收款码不可用，请联系店主。</p>
-        <p>{{ order.paymentNotice }}</p>
+        <p v-if="timedOut" role="status">付款时间已到，正在确认订单状态。已经付款请点击「我已支付」或联系店主核对。</p>
+        <p v-else>请在 <strong>{{ countdown }}</strong> 内完成付款</p>
+        <img v-if="order.qrUrl && !imageFailed && !paymentBlocked && !timedOut" :key="order.paymentQrId + ':' + imageRevision"
+          class="digital-qr" :src="order.qrUrl" :alt="channelNames[order.paymentChannel] + '收款码'" @error="imageFailed = true; issue = 'network'" />
+        <p v-else-if="!timedOut" class="digital-error">{{ paymentBlocked ? '请先联系店主核对扣款' : '当前收款码未能显示，请重新加载或联系店主。' }}</p>
+        <p v-if="wechatBrowser && order.paymentChannel === 'alipay_qr' && order.qrUrl && !imageFailed && !paymentBlocked && !timedOut">
+          在微信里可长按保存收款码或截图，再打开支付宝扫一扫，从相册选择图片。
+        </p>
+        <p v-if="order.qrUrl && order.paymentQrId && !paymentBlocked && !timedOut">定额收款 {{ formatPrice(order.totalCents) }}</p>
+        <div v-if="order.paymentQrId && !paymentBlocked && !timedOut" class="digital-actions">
+          <button type="button" class="button secondary" :disabled="busy" @click="reloadCode">重新加载</button>
+          <button type="button" class="button secondary" :disabled="busy" @click="resolvePayment('switch-payment-qr')">未扣款，换一张码</button>
+        </div>
+        <p v-if="!timedOut">{{ order.paymentNotice }}</p>
         <button type="button" class="button primary" :disabled="busy" @click="paid">
           {{ busy ? '正在提交…' : '我已支付' }}
         </button>
@@ -127,6 +204,16 @@ async function copy(value: string) {
         <button type="button" class="button secondary" @click="refresh?.()">刷新进度</button>
       </div>
 
+      <details v-if="order.paymentQrId && order.status !== 'delivered'" class="digital-token">
+        <summary>反馈支付问题</summary>
+        <label>问题类型
+          <select v-model="issue">
+            <option v-for="(label, value) in paymentIssueNames" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
+        <button type="button" class="button secondary" :disabled="busy" @click="resolvePayment('payment-issue')">提交反馈</button>
+      </details>
+      <p v-if="issueStatus" role="status">{{ issueStatus }}</p>
       <details v-if="queryToken" class="digital-token">
         <summary>保存游客查单凭证</summary>
         <label>查询凭证 <input :value="queryToken" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
@@ -134,7 +221,10 @@ async function copy(value: string) {
           @click="copy('订单号 ' + order.number + '\n查询凭证 ' + queryToken)">复制查单信息</button>
       </details>
       <p v-if="copyStatus" class="digital-muted" role="status">{{ copyStatus }}</p>
-      <p v-if="order.contactWechat" class="digital-muted">客服微信 {{ order.contactWechat }}</p>
+      <div v-if="order.contactWechat" class="digital-actions">
+        <span>客服微信 {{ order.contactWechat }}</span>
+        <button type="button" class="button secondary" @click="copy(order.contactWechat)">复制客服微信</button>
+      </div>
     </template>
   </section>
 </template>

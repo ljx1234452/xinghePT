@@ -1,3 +1,4 @@
+import { newRequestId } from '../request-id'
 /**
  * 人工客服会话状态管理 Composable（同时支持顾客端、商家客服工作台及 AssistantPane 内嵌人工对话模式）。
  * 核心机制：
@@ -200,7 +201,7 @@ export function useSupportChat(role: Role, session: SessionCsrf & { tenantId?: s
     const shopId = entry.value?.shopId ?? thread?.shopId
     if (!shopId) return
     if (outbox?.text !== text) {
-      outbox = { ...entry.value, requestId: crypto.randomUUID(), text, shopId, threadId: thread?.id }
+      outbox = { ...entry.value, requestId: newRequestId(), text, shopId, threadId: thread?.id }
     }
     busy.value = true
     error.value = ''

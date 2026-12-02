@@ -24,6 +24,10 @@ services:
       mysql:
         condition: service_healthy
     environment:
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      XINGHE_RECEIPT_OCR_MODEL: ${XINGHE_RECEIPT_OCR_MODEL:-qwen-vl-ocr}
+      XINGHE_RECEIPT_OCR_TIMEOUT_SECONDS: ${XINGHE_RECEIPT_OCR_TIMEOUT_SECONDS:-20}
       SERVER_ADDRESS: 0.0.0.0
       SERVER_FORWARD_HEADERS_STRATEGY: native
       XINGHE_DB_HOST: mysql

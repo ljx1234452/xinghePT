@@ -1,3 +1,4 @@
+import { newRequestId } from '../request-id'
 import {
   highestPrice, matchesQuery, type ListQuery, type Product, type ProductInput, type ProductPage,
   type ProductVariant, type PublicationItem, type PublicationOutcome, type PublicationResult,
@@ -149,7 +150,7 @@ export function createProduct(shop: ShopId, input: ProductInput) {
   const source = readCatalog()
   const product = {
     ...input, ...withVariantIds(input.variants),
-    id: `${shop.toUpperCase()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+    id: `${shop.toUpperCase()}-${newRequestId().slice(0, 8).toUpperCase()}`,
     productNo: nextProductNo(source[shop]),
     revision: 1,
     updatedAt: new Date().toISOString(),
@@ -165,7 +166,7 @@ function reviseProduct(product: MockProduct, input: Partial<ProductInput>): Mock
 }
 
 function withVariantIds(variants?: ProductVariant[]) {
-  return variants === undefined ? {} : { variants: variants.map(variant => ({ ...variant, id: variant.id ?? crypto.randomUUID() })) }
+  return variants === undefined ? {} : { variants: variants.map(variant => ({ ...variant, id: variant.id ?? newRequestId() })) }
 }
 
 /** 离线演示商品更新：校验乐观锁 revision，若已被并发修改则返回 conflict */

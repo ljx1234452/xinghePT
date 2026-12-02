@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { newRequestId } from '../request-id'
 /**
  * 商品详情与商家预览双模组件：
  * - `merchant = true`（B 端商家预览）：展示上下架可见性提示、具体库存件数及返回编辑/查看公开页快捷入口，隐藏购买按钮；
@@ -96,7 +97,7 @@ function confirmCartSelection() {
   if (!purchaseShop || !canBuy.value || adding.value) return
   const variantId = activeVariant.value?.id ?? null
   const pending = readPendingCart(purchaseShop, product.id)
-  const requestId = pending?.variantId === variantId && pending.quantity === quantity.value ? pending.requestId : crypto.randomUUID()
+  const requestId = pending?.variantId === variantId && pending.quantity === quantity.value ? pending.requestId : newRequestId()
   cartDraft.value = { shopId: purchaseShop, productId: product.id, variantId, quantity: quantity.value, requestId,
     itemName: product.name, variantName: activeVariant.value?.name }
   cartError.value = ''

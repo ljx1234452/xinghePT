@@ -1,8 +1,12 @@
 package com.commerceai.order;
 
+import com.commerceai.product.DigitalProductFields;
+import com.commerceai.product.PublicCatalogChanged;
 import com.commerceai.upstream.AiviphaoClient;
+import java.util.HashSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -16,15 +20,17 @@ class UpstreamScheduler {
     private final AiviphaoClient upstream;
     private final DigitalShopSettings settings;
     private final MerchantNotifyService notify;
+    private final ApplicationEventPublisher events;
 
     UpstreamScheduler(JdbcTemplate jdbc, DigitalOrders orders, DigitalFulfillment fulfillment, AiviphaoClient upstream,
-                      DigitalShopSettings settings, MerchantNotifyService notify) {
+                      DigitalShopSettings settings, MerchantNotifyService notify, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.orders = orders;
         this.fulfillment = fulfillment;
         this.upstream = upstream;
         this.settings = settings;
         this.notify = notify;
+        this.events = events;
     }
 
     @Scheduled(fixedDelay = 30_000, initialDelay = 15_000)
@@ -85,5 +91,59 @@ class UpstreamScheduler {
         }
     }
 
+    @Scheduled(fixedDelay = 300_000, initialDelay = 60_000)
+    void syncStock() {
+        String shop = upstream.shopId();
+        if (!upstream.availableFor(shop)) return;
+        syncStockForShop(shop);
+    }
+
+    SyncResult syncStockForShop(String shop) {
+        if (!upstream.availableFor(shop)) return new SyncResult(0, 0);
+        var variants = jdbc.query("""
+                SELECT v.product_id, v.id, v.upstream_code, v.upstream_race, v.upstream_sku_json
+                FROM product_variant v JOIN product p ON p.id = v.product_id
+                WHERE p.tenant_id = ? AND p.product_type = 'digital'
+                  AND v.delivery_mode = 'upstream_api'
+                  AND v.upstream_code IS NOT NULL AND v.upstream_code <> ''
+                """, (row, index) -> new BoundVariant(row.getString(1), row.getString(2), row.getString(3),
+                row.getString(4), row.getString(5)), shop);
+        int synced = 0;
+        int failed = 0;
+        var touchedProducts = new HashSet<String>();
+        for (var variant : variants) {
+            try {
+                var data = upstream.inventory(variant.code(), variant.race(), DigitalProductFields.sku(variant.skuJson()));
+                int count = data.path("count").asInt(-1);
+                if (count < 0) {
+                    failed++;
+                    continue;
+                }
+                int stock = Math.clamp(count, 0, 999_999);
+                jdbc.update("UPDATE product_variant SET stock = ? WHERE product_id = ? AND id = ?",
+                        stock, variant.productId(), variant.variantId());
+                touchedProducts.add(variant.productId());
+                synced++;
+            } catch (RuntimeException error) {
+                failed++;
+                LOG.warn("Upstream stock sync failed for variant {}: {}", variant.variantId(), error.getMessage());
+            }
+        }
+        if (!touchedProducts.isEmpty()) {
+            for (String productId : touchedProducts) {
+                jdbc.update("""
+                        UPDATE product p
+                        SET p.stock = (SELECT COALESCE(SUM(v.stock), 0) FROM product_variant v WHERE v.product_id = p.id),
+                            p.updated_at = GREATEST(CURRENT_TIMESTAMP(6), TIMESTAMPADD(MICROSECOND, 1, p.updated_at))
+                        WHERE p.tenant_id = ? AND p.id = ?
+                        """, shop, productId);
+            }
+            events.publishEvent(new PublicCatalogChanged(shop));
+        }
+        return new SyncResult(synced, failed);
+    }
+
     private record Due(String shop, String number, boolean late) {}
+    private record BoundVariant(String productId, String variantId, String code, String race, String skuJson) {}
+    record SyncResult(int synced, int failed) {}
 }

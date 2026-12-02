@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MerchantFixedPaymentCodes from './MerchantFixedPaymentCodes.vue'
 import { onMounted, reactive, shallowRef } from 'vue'
 import type { MerchantSession } from '../product-api'
 import { merchant, message, type Settings } from './api'
@@ -93,5 +94,6 @@ onMounted(load)
         <button type="button" class="button secondary" :disabled="busy" @click="test">测试已保存的通知地址</button>
       </div>
     </form>
+    <MerchantFixedPaymentCodes :session="session" />
   </section>
 </template>

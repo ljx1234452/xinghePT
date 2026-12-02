@@ -1,3 +1,4 @@
+import { newRequestId } from '../request-id'
 /**
  * 智能客服会话状态管理 Composable（支持平台总客服与指定店铺智能客服两种作用域）。
  * 核心职责：
@@ -119,7 +120,7 @@ export function useAssistantChat(session: SessionCsrf, shopId?: string) {
   async function ensureShopThread() {
     if (!shopId || threadId.value) return true
     const current = selection
-    newThreadId ??= crypto.randomUUID()
+    newThreadId ??= newRequestId()
     const request = creating ??= createAssistantThread(session, newThreadId, shopId)
     try {
       const thread = await request
@@ -146,7 +147,7 @@ export function useAssistantChat(session: SessionCsrf, shopId?: string) {
     // 当内容或上下文变化时重新分配幂等 requestId，否则复用原 outbox 以支持安全重试
     if (!outbox || outbox.text !== text || outbox.focusedOrderNumber !== focusedOrderNumber
         || outbox.selectedOrderNumber !== selectedOrderNumber || outbox.threadId !== threadId.value || outbox.productId !== productId) {
-      outbox = { requestId: crypto.randomUUID(), text, focusedOrderNumber, selectedOrderNumber, threadId: threadId.value, productId }
+      outbox = { requestId: newRequestId(), text, focusedOrderNumber, selectedOrderNumber, threadId: threadId.value, productId }
     }
     sending.value = true
     error.value = ''
@@ -233,7 +234,7 @@ export function useAssistantChat(session: SessionCsrf, shopId?: string) {
         || transferOutbox.orderNumber !== input.orderNumber || transferOutbox.productId !== input.productId
         || transferOutbox.originalRequestId !== input.originalRequestId
         || transferOutbox.threadId !== threadId.value) {
-      transferOutbox = { ...input, requestId: crypto.randomUUID(), threadId: threadId.value }
+      transferOutbox = { ...input, requestId: newRequestId(), threadId: threadId.value }
     }
     transferring.value = true
     error.value = ''
@@ -292,7 +293,7 @@ export function useAssistantChat(session: SessionCsrf, shopId?: string) {
     if (sending.value || transferring.value || changing.value || creating) return false
     changing.value = true
     error.value = ''
-    newThreadId ??= crypto.randomUUID()
+    newThreadId ??= newRequestId()
     try {
       const thread = await createAssistantThread(session, newThreadId, shopId)
       newThreadId = undefined

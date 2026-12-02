@@ -23,20 +23,23 @@ class DigitalFulfillment {
     private final JdbcTemplate jdbc;
     private final AiviphaoClient upstream;
     private final TransactionTemplate tx;
+    private final PaymentReceipts paymentReceipts;
 
-    DigitalFulfillment(DigitalOrderStore store, JdbcTemplate jdbc, AiviphaoClient upstream, PlatformTransactionManager transactions) {
+    DigitalFulfillment(DigitalOrderStore store, JdbcTemplate jdbc, AiviphaoClient upstream, PlatformTransactionManager transactions,
+                       PaymentReceipts paymentReceipts) {
         this.store = store;
         this.jdbc = jdbc;
         this.upstream = upstream;
+        this.paymentReceipts = paymentReceipts;
         this.tx = new TransactionTemplate(transactions);
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
-    DigitalOrders.MerchantView confirm(String shop, String number, Confirm command) {
+    DigitalOrders.MerchantView confirm(String shop, String number, Confirm command, String operator) {
         DigitalOrderStore.Row claimed = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             try {
-                claimed = tx.execute(status -> claim(shop, number, command));
+                claimed = tx.execute(status -> claim(shop, number, command, operator));
                 break;
             } catch (DuplicateKeyException error) {
                 if (attempt == 2) throw conflict("未能分配上游采购请求号，请重试");
@@ -70,7 +73,7 @@ class DigitalFulfillment {
         return merchantView(store.orders("AND o.shop_id = ? AND o.number = ?", shop, number).getFirst(), true);
     }
 
-    private DigitalOrderStore.Row claim(String shop, String number, Confirm command) {
+    private DigitalOrderStore.Row claim(String shop, String number, Confirm command, String operator) {
         var order = store.lock(shop, number);
         String mode = command.mode() == null || command.mode().isBlank() ? order.mode() : command.mode();
         boolean fallback = "fulfill_failed".equals(order.status());
@@ -79,6 +82,7 @@ class DigitalFulfillment {
         }
         if (!MODES.contains(mode)) throw bad("请选择发货方式");
         if (fallback && "upstream_api".equals(mode)) throw conflict("请处理原采购记录或选择本地、手动履约");
+        if (!fallback) paymentReceipts.confirm(order, command.payment(), operator);
         String note = DigitalShopSettings.text(command.manualNote(), 4000, "交付说明");
         if ("upstream_api".equals(mode)) {
             if (order.requestNo() != null) throw conflict("请核对原上游采购");
@@ -276,7 +280,7 @@ class DigitalFulfillment {
                 && ACTIVE.contains(order.status());
     }
 
-    record Confirm(String mode, String manualSecret, String manualNote) {
+    record Confirm(String mode, String manualSecret, String manualNote, PaymentReceipts.Evidence payment) {
         @Override public String toString() { return "DigitalConfirm[mode=" + mode + "]"; }
     }
     record Resolve(String outcome, String note) {}

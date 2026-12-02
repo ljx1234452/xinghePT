@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { newRequestId } from '../request-id'
 /**
  * 确认订单与提交结算组件（同时支持单品立即购买与购物车多商品合并结算）。
  * 核心机制：
@@ -33,7 +34,7 @@ const priceChanged = shallowRef(false)
 const saved = shallowRef(false)
 const busy = shallowRef(false)
 // 整个确认页生命周期共享同一个幂等键，防止网络超时后重交产生重复订单
-const requestId = globalThis.crypto.randomUUID()
+const requestId = newRequestId()
 const total = computed(() => pricedItems.value
   ? pricedItems.value.reduce((sum, line) => sum + line.quantity * line.price, 0)
   : (Number.isSafeInteger(quantity.value) && quantity.value > 0 ? quantity.value : 0) * confirmedPrice.value)

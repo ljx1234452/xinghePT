@@ -9,6 +9,8 @@ const props = defineProps<{ session: MerchantSession; number?: string }>()
 const orders = shallowRef<MerchantOrder[]>([])
 const upstream = shallowRef<UpstreamStatus>()
 const balanceBusy = shallowRef(false)
+const syncBusy = shallowRef(false)
+const syncMessage = shallowRef('')
 const busy = shallowRef(false)
 const error = shallowRef('')
 const balanceError = shallowRef('')
@@ -38,6 +40,20 @@ async function balance() {
   finally { balanceBusy.value = false }
 }
 
+async function syncStock() {
+  if (syncBusy.value) return
+  syncBusy.value = true
+  balanceError.value = ''
+  syncMessage.value = ''
+  try {
+    const result = await merchant<{ synced: number; failed: number }>(props.session, 'upstream/sync-stock', 'POST')
+    syncMessage.value = result.failed > 0
+      ? `已同步 ${result.synced} 个规格的官方库存（${result.failed} 个失败）`
+      : `已同步 ${result.synced} 个规格的官方库存`
+  } catch (cause) { balanceError.value = message(cause) }
+  finally { syncBusy.value = false }
+}
+
 onMounted(() => { void refresh(); void balance() })
 </script>
 
@@ -52,8 +68,12 @@ onMounted(() => { void refresh(); void balance() })
         <span v-if="upstream?.connected">上游余额 <strong>{{ formatPrice(upstream.balanceCents ?? 0) }}</strong></span>
         <span v-else class="digital-muted">{{ upstream?.enabled ? '上游暂不可用' : '上游未启用' }}</span>
         <button type="button" class="button secondary" :disabled="balanceBusy" @click="balance">刷新余额</button>
+        <button v-if="upstream?.enabled" type="button" class="button secondary" :disabled="syncBusy" @click="syncStock">
+          {{ syncBusy ? '同步中…' : '同步官方库存' }}
+        </button>
       </div>
     </div>
+    <p v-if="syncMessage" class="digital-muted" role="status">{{ syncMessage }}</p>
     <p v-if="balanceError || upstream?.error" class="digital-error">{{ balanceError || upstream?.error }}</p>
     <template v-if="!number">
       <div class="digital-section-heading digital-order-filter">

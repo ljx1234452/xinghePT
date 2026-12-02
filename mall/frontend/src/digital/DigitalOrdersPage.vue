@@ -10,6 +10,7 @@ import './digital.css'
 const hash = shallowRef(window.location.hash)
 const publicOrder = computed(() => hash.value.startsWith('#order/') ? hash.value.slice(7) : '')
 const mine = computed(() => hash.value === '#mine')
+watch(mine, value => { document.title = value ? '我的数字订单 · 星河商城' : '订单查询 · 星河商城' }, { immediate: true })
 const number = shallowRef('')
 const token = shallowRef('')
 const selected = shallowRef<{ number: string; token?: string }>()

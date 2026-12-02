@@ -7,6 +7,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import org.slf4j.LoggerFactory;
@@ -36,14 +38,32 @@ class MerchantNotifyService {
 
     @TransactionalEventListener
     void paymentMarked(PaymentMarked event) {
-        sendAsync(event.shop(), "星河商城待核款", event.description() + "\n订单：" + event.number()
-                + "\n商家后台：" + baseUrl + "/live.html#digital/orders/" + event.number());
+        queue(event.shop(), "星河商城待核款", event.description() + "\n订单：" + event.number(),
+                orderLink(event.number()), "打开后台核款", false);
+    }
+
+    @TransactionalEventListener
+    void orderAlert(OrderAlert event) {
+        queue(event.shop(), event.title(), event.text() + "\n订单：" + event.number(),
+                orderLink(event.number()), "打开订单", true);
+    }
+
+    void paymentCodeAlert(String shop, String text) {
+        queue(shop, "星河商城收款码检查失败", text, baseUrl + "/live.html#digital/settings", "打开收款设置", true);
+    }
+
+    private String orderLink(String number) {
+        return baseUrl + "/live.html#digital/orders/" + number;
     }
 
     void sendAsync(String shop, String title, String text) {
+        queue(shop, title, text, null, null, true);
+    }
+
+    private void queue(String shop, String title, String text, String link, String button, boolean alert) {
         try {
             executor.execute(() -> {
-                if (!send(shop, title, text)) LOG.warn("Digital order notification failed for shop {}", shop);
+                if (!send(shop, title, text, link, button, alert)) LOG.warn("Digital order notification failed for shop {}", shop);
             });
         } catch (RuntimeException error) {
             LOG.warn("Could not queue digital order notification for shop {}", shop);
@@ -51,16 +71,21 @@ class MerchantNotifyService {
     }
 
     boolean send(String shop, String title, String text) {
+        return send(shop, title, text, null, null, false);
+    }
+
+    private boolean send(String shop, String title, String text, String link, String button, boolean alert) {
         try {
             String webhook = settings.get(shop).notifyWebhookUrl();
             if (webhook == null || webhook.isBlank()) return true;
             var uri = DigitalShopSettings.webhookUri(webhook);
             String host = uri.getHost().toLowerCase(java.util.Locale.ROOT);
             boolean serverChan = "sctapi.ftqq.com".equals(host);
-            String content = title + "\n" + text;
-            String body = serverChan ? "title=" + encode(title) + "&desp=" + encode(text)
+            String details = link == null ? text : text + "\n" + button + "：" + link;
+            String content = title + "\n" + details;
+            String body = serverChan ? "title=" + encode(title) + "&desp=" + encode(details)
                     : json.writeValueAsString("open.feishu.cn".equals(host)
-                        ? Map.of("msg_type", "text", "content", Map.of("text", content))
+                        ? feishuCard(title, text, link, button, alert)
                         : Map.of("msgtype", "text", "text", Map.of("content", content)));
             var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(8))
                     .header("Content-Type", serverChan ? "application/x-www-form-urlencoded" : "application/json")
@@ -80,9 +105,26 @@ class MerchantNotifyService {
         return false;
     }
 
+    static Map<String, Object> feishuCard(String title, String text, String link, String button, boolean alert) {
+        List<Map<String, Object>> elements = new ArrayList<>();
+        elements.add(Map.of("tag", "div", "text", plainText(text)));
+        if (link != null && (link.startsWith("https://") || link.startsWith("http://"))) {
+            elements.add(Map.of("tag", "button", "type", "primary", "text", plainText(button),
+                    "behaviors", List.of(Map.of("type", "open_url", "default_url", link))));
+        }
+        return Map.of("msg_type", "interactive", "card", Map.of("schema", "2.0",
+                "header", Map.of("title", plainText(title), "template", alert ? "red" : "blue"),
+                "body", Map.of("elements", elements)));
+    }
+
+    private static Map<String, String> plainText(String text) {
+        return Map.of("tag", "plain_text", "content", text);
+    }
+
     private static String encode(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
+    record OrderAlert(String shop, String number, String title, String text) {}
     record PaymentMarked(String shop, String number, String description) {}
 }

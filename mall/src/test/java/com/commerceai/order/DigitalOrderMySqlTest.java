@@ -65,6 +65,7 @@ class DigitalOrderMySqlTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private ProductService products;
     @Autowired private UpstreamScheduler scheduler;
+    @Autowired private FixedPaymentQr paymentQr;
     @Autowired private CustomerAccounts accounts;
     @Autowired private ApplicationEvents events;
     @MockitoBean private AiviphaoClient upstream;
@@ -287,12 +288,184 @@ class DigitalOrderMySqlTest {
         mvc.perform(post("/api/merchant/digital-orders/{number}/cancel", cancelled).with(merchant("a")).with(csrf().asHeader()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("cancelled"));
         jdbc.update("UPDATE mall_order SET created_at = TIMESTAMPADD(MINUTE, -31, CURRENT_TIMESTAMP(6)) WHERE number = ?", expired);
+        mvc.perform(get(PUBLIC + "/{number}", expired).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("unpaid"))
+                .andExpect(jsonPath("$.paymentExpiresAt").isString()).andExpect(jsonPath("$.qrUrl").doesNotExist());
         scheduler.expireUnpaid();
         scheduler.expireUnpaid();
         mvc.perform(get(PUBLIC + "/{number}", expired).header(TOKEN_HEADER, TOKEN))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("cancelled"));
         assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
         assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, product.variants().getFirst().id())).isEqualTo(4);
+    }
+
+    @Test
+    void fixedQrRequiresVerificationMatchesPriceAndNeverReusesReceipt() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String first = createFixedQr("测试主码", 2990);
+        String backup = createFixedQr("测试备用码", 2990);
+        String other = createFixedQr("其他金额", 4990);
+        verifyQr(first);
+        verifyQr(backup);
+        verifyQr(other);
+        place(order(product, "{}").replace("\"quantity\":1", "\"quantity\":2")).andExpect(status().isBadRequest());
+        String body = order(product, "{}");
+        String one = number(place(body).andExpect(jsonPath("$.paymentQrId").isString()));
+        String selected = jdbc.queryForObject("SELECT payment_qr_id FROM mall_order WHERE number = ?", String.class, one);
+        place(body).andExpect(jsonPath("$.paymentQrId").value(selected));
+        String two = number(place(order(product, "{}")));
+        assertThat(jdbc.queryForObject("SELECT payment_qr_id FROM mall_order WHERE number = ?", String.class, two))
+                .isNotEqualTo(selected).isIn(first, backup);
+        String replacement = selected.equals(first) ? backup : first;
+        String path = PUBLIC + "/{number}/switch-payment-qr";
+        String switchInput = "{\"qrId\":\"" + selected + "\",\"noDebit\":true}";
+        mvc.perform(post(path, one).contentType(MediaType.APPLICATION_JSON).content(switchInput))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(path, one).with(guestIp()).header(TOKEN_HEADER, TOKEN)
+                        .contentType(MediaType.APPLICATION_JSON).content(switchInput))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.paymentQrId").value(replacement));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM payment_qr_attempt WHERE order_number = ?", Integer.class, one))
+                .isEqualTo(2);
+
+        marked(one);
+        marked(two);
+        var arrived = java.time.LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
+        assertThat(events.stream(MerchantNotifyService.PaymentMarked.class))
+                .anyMatch(event -> event.number().equals(one) && event.description().contains("买家报付款时间（北京时间）"));
+        String command = """
+                {"mode":"manual","manualSecret":"synthetic-card","payment":{
+                  "receivedAt":"%s","receivedCents":2990,"qrId":"%s"}}
+                """.formatted(arrived, replacement);
+        merchantAction(one, "confirm-and-deliver", command.replace("2990", "2900")).andExpect(status().isBadRequest());
+        merchantAction(one, "confirm-and-deliver", command).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"));
+        merchantAction(two, "confirm-and-deliver", command).andExpect(status().isConflict());
+        var extra = mvc.perform(post("/api/merchant/digital-orders/{number}/late-payment", one)
+                        .with(merchant("a")).with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON).content("""
+                            {"qrId":"%s","receivedAt":"%s","receivedCents":2990,"payerLabel":"**涛"}
+                            """.formatted(selected, arrived.plusSeconds(1))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.receipts[1].extraPayment").value(true))
+                .andExpect(jsonPath("$.receipts[1].outcome").value("late")).andReturn().getResponse();
+        String key = JsonPath.read(extra.getContentAsString(StandardCharsets.UTF_8), "$.receipts[1].receiptKey");
+        mvc.perform(post("/api/merchant/digital-orders/{number}/late-refund", one)
+                        .with(merchant("a")).with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"receiptKey\":\"" + key + "\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.receipts[1].outcome").value("refunded"));
+        mvc.perform(get(PUBLIC + "/{number}", one).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"))
+                .andExpect(jsonPath("$.deliverySecret").value("synthetic-card"));
+    }
+
+    @Test
+    void fixedQrDebitReportBlocksSwitchAndClosedOrderKeepsLatePaymentRecord() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String first = createFixedQr("测试码", 2990);
+        verifyQr(first);
+        String number = number(place(order(product, "{}")));
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post(PUBLIC + "/{number}/payment-issue", number).with(guestIp()).header(TOKEN_HEADER, TOKEN)
+                            .contentType(MediaType.APPLICATION_JSON).content("""
+                                {"qrId":"%s","reason":"debited"}
+                                """.formatted(first)))
+                    .andExpect(status().isNoContent());
+        }
+        mvc.perform(get(PUBLIC + "/{number}", number).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.paymentReviewRequired").value(true))
+                .andExpect(jsonPath("$.qrUrl").doesNotExist());
+        assertThat(jdbc.queryForObject("SELECT reports FROM payment_qr_report WHERE order_number = ?",
+                Integer.class, number)).isEqualTo(2);
+        mvc.perform(post("/api/merchant/digital-orders/{number}/cancel", number).with(merchant("a")).with(csrf().asHeader()))
+                .andExpect(status().isOk());
+        var received = mvc.perform(post("/api/merchant/digital-orders/{number}/late-payment", number).with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"qrId":"%s","receivedAt":"%s","receivedCents":2990}
+                            """.formatted(first, java.time.LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.receipts[0].outcome").value("late"))
+                .andExpect(jsonPath("$.receipts[0].extraPayment").value(false)).andReturn().getResponse();
+        String key = JsonPath.read(received.getContentAsString(StandardCharsets.UTF_8), "$.receipts[0].receiptKey");
+        mvc.perform(post("/api/merchant/digital-orders/{number}/late-refund", number).with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"receiptKey":"%s","refundReference":"refund-1"}
+                            """.formatted(key)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.receipts[0].outcome").value("refunded"));
+    }
+
+    @Test
+    void scheduledImageCheckRemovesDamagedCodeAndKeepsHealthyBackup() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String damaged = createFixedQr("待损坏主码", 2990);
+        String backup = createFixedQr("正常备用码", 2990);
+        verifyQr(damaged);
+        verifyQr(backup);
+        jdbc.update("UPDATE shop_payment_qr SET image_url = 'damaged' WHERE id = ?", damaged);
+        paymentQr.checkImages();
+        assertThat(paymentQr.healthy(damaged)).isFalse();
+        assertThat(paymentQr.healthy(backup)).isTrue();
+        place(order(product, "{}")).andExpect(status().isOk()).andExpect(jsonPath("$.paymentQrId").value(backup));
+    }
+
+    @Test
+    void receiptProofIsOptionalPrivateAndCannotBeReused() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String code = createFixedQr("核款截图测试码", 2990);
+        verifyQr(code);
+        String first = number(place(order(product, "{}")));
+        String second = number(place(order(product, "{}")));
+        String image = codeImage();
+        String endpoint = "/api/merchant/digital-orders/{number}/parse-receipt-image";
+        String input = "{\"imageUrl\":\"" + image + "\"}";
+        mvc.perform(post(endpoint, first).with(merchant("b")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content(input))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(endpoint, first).with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content(input))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.duplicateProof").value(false));
+        marked(first);
+        marked(second);
+        var arrival = java.time.LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
+        String command = """
+                {"mode":"manual","manualSecret":"test-proof-card","payment":{
+                  "receivedAt":"%s","receivedCents":2990,"qrId":"%s","proofImageUrl":"%s"}}
+                """.formatted(arrival, code, image);
+        merchantAction(first, "confirm-and-deliver", command).andExpect(status().isOk());
+        var review = mvc.perform(get("/api/merchant/digital-orders/{number}/payment-review", first).with(merchant("a")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.receipts[0].hasProof").value(true))
+                .andExpect(jsonPath("$.receipts[0].proofImageUrl").doesNotExist()).andReturn().getResponse();
+        String key = JsonPath.read(review.getContentAsString(StandardCharsets.UTF_8), "$.receipts[0].receiptKey");
+        String proofPath = "/api/merchant/digital-orders/{number}/receipts/{key}/proof";
+        mvc.perform(get(proofPath, first, key).with(merchant("b"))).andExpect(status().isNotFound());
+        mvc.perform(get(proofPath, second, key).with(merchant("a"))).andExpect(status().isNotFound());
+        mvc.perform(get(proofPath, first, key).with(merchant("a"))).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andExpect(jsonPath("$.imageUrl").value(image));
+        mvc.perform(post(endpoint, second).with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content(input))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.duplicateProof").value(true));
+        merchantAction(second, "confirm-and-deliver", command.replace(arrival.toString(), arrival.plusSeconds(1).toString())
+                        .replace("image/png", "IMAGE/PNG"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.detail").value("这张收款截图已登记，请换用单笔账单截图"));
+    }
+
+    private static String codeImage() throws Exception {
+        var pixels = new com.google.zxing.qrcode.QRCodeWriter().encode("synthetic test code",
+                com.google.zxing.BarcodeFormat.QR_CODE, 150, 150);
+        var stream = new java.io.ByteArrayOutputStream();
+        com.google.zxing.client.j2se.MatrixToImageWriter.writeToStream(pixels, "PNG", stream);
+        return "data:image/png;base64," + java.util.Base64.getEncoder().encodeToString(stream.toByteArray());
+    }
+
+    private String createFixedQr(String label, long amount) throws Exception {
+        String image = codeImage();
+        var response = mvc.perform(post("/api/merchant/payment-qrs").with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"label":"%s","channel":"wechat_qr","amountCents":%d,"imageUrl":"%s"}
+                            """.formatted(label, amount, image)))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return JsonPath.read(response.getContentAsString(StandardCharsets.UTF_8), "$.id");
+    }
+
+    private void verifyQr(String id) throws Exception {
+        mvc.perform(post("/api/merchant/payment-qrs/{id}/verify", id).with(merchant("a")).with(csrf().asHeader()))
+                .andExpect(status().isNoContent());
     }
 
     private Product product(String mode, String kind, String fields) {

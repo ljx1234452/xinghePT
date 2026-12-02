@@ -21,7 +21,7 @@ export const channelNames: Record<PaymentChannel, string> = { wechat_qr: '微信
 export const modeNames: Record<DeliveryMode, string> = { upstream_api: '上游发货', local_pool: '本地卡密池', manual: '手动发货' }
 
 export interface BuyerField { name: string; label: string; required: boolean; placeholder?: string }
-export interface PaymentInfo { wechatEnabled: boolean; alipayEnabled: boolean; paymentNotice: string; contactWechat: string }
+export interface PaymentInfo { wechatEnabled: boolean; alipayEnabled: boolean; paymentNotice: string; contactWechat: string; fixedAmount: boolean }
 export interface Settings {
   wechatQrUrl: string | null; alipayQrUrl: string | null; paymentNotice: string; contactWechat: string
   notifyWebhookUrl: string | null; lowBalanceThresholdCents: number
@@ -33,6 +33,7 @@ export interface BuyerOrder {
   qrUrl: string | null; paymentNotice: string | null; contactWechat: string | null; deliverySecret: string | null
   deliveryNote: string | null; usageGuide: string | null; maskedRecipient: string | null; createdAt: string
   buyerMarkedPaidAt: string | null; confirmedPaidAt: string | null; deliveredAt: string | null
+  paymentQrId: string | null; paymentReviewRequired: boolean; paymentExpiresAt: string
 }
 
 export interface MerchantOrder {
@@ -42,7 +43,7 @@ export interface MerchantOrder {
   deliveryNote: string | null; createdAt: string; buyerMarkedPaidAt: string | null; confirmedPaidAt: string | null
   deliveredAt: string | null; verifiedBy: string | null; verificationNote: string | null; upstreamRequestNo: string | null
   upstreamTradeNo: string | null; upstreamCostCents: number | null; upstreamStatus: string | null; upstreamError: string | null
-  resolvedBy: string | null; resolutionNote: string | null
+  resolvedBy: string | null; resolutionNote: string | null; paymentQrLabel: string | null
 }
 
 export interface PlaceOrder {
@@ -90,8 +91,45 @@ export function merchant<T>(session: MerchantSession, endpoint: string, method =
     write(method, payload, method === 'GET' ? undefined : session, { 'X-Expected-Tenant': session.tenantId }))
 }
 
-export function paymentInfo(shop: string, signal?: AbortSignal) {
-  return request<PaymentInfo>(`/api/public/shops/${encodeURIComponent(shop)}/payment-info`, { signal })
+export function paymentInfo(shop: string, productId: string, variantId: string, signal?: AbortSignal) {
+  const query = new URLSearchParams({ productId, variantId })
+  return request<PaymentInfo>(`/api/public/shops/${encodeURIComponent(shop)}/payment-info?${query}`, { signal })
+}
+
+export type PaymentIssue = 'invalid' | 'network' | 'failed' | 'debited'
+export const paymentIssueNames: Record<PaymentIssue, string> = {
+  invalid: '收款码失效', network: '二维码加载失败／网络超时',
+  failed: '支付失败', debited: '已扣款或不确定是否扣款',
+}
+export interface PaymentReceipt {
+  receiptKey: string; legacyTransactionNo: string | null; receivedCents: number
+  receivedAt: string | null; payerLabel: string | null; extraPayment: boolean
+  outcome: 'confirmed' | 'late' | 'refunded'; refundReference: string | null; hasProof: boolean
+}
+export interface ReceiptCandidate {
+  channel: PaymentChannel | null
+  receivedAt: string | null
+  receivedCents: number | null
+  payerLabel: string | null
+  warnings: string[]
+}
+export interface ParsedReceipt {
+  candidates: ReceiptCandidate[]
+  duplicateProof: boolean
+  message: string | null
+}
+export interface PaymentReview {
+  currentQrId: string | null
+  attempts: { id: string; label: string; assignedAt: string }[]
+  receipts: PaymentReceipt[]
+  reports: { label: string; reason: PaymentIssue; count: number; reportedAt: string }[]
+}
+
+export function paymentAction<T>(number: string, action: 'switch-payment-qr' | 'payment-issue',
+                                 payload: unknown, token?: string, session?: SessionCsrf) {
+  const path = token ? '/api/public/orders/' : '/api/customer/digital-orders/'
+  return request<T>(path + encodeURIComponent(number) + '/' + action,
+    write('POST', payload, session, token ? { 'X-Guest-Query-Token': token } : {}))
 }
 
 export function placeOrder(input: PlaceOrder, session?: SessionCsrf) {
@@ -122,6 +160,8 @@ export function newGuestToken() {
   const bytes = crypto.getRandomValues(new Uint8Array(32))
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
+
+export { newRequestId } from '../request-id'
 
 export function rememberToken(number: string, token: string) {
   try { sessionStorage.setItem('xinghe:guest-order:' + number, token) } catch { /* private browser storage */ }

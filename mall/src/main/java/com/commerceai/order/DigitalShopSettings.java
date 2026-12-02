@@ -102,11 +102,8 @@ class DigitalShopSettings {
                     String notifyWebhookUrl, Long lowBalanceThresholdCents) {
         String qr(String channel) { return "wechat_qr".equals(channel) ? wechatQrUrl : alipayQrUrl; }
 
-        PublicInfo publicInfo() {
-            return new PublicInfo(wechatQrUrl != null, alipayQrUrl != null, wechatQrUrl, alipayQrUrl, paymentNotice, contactWechat);
-        }
     }
 
     record PublicInfo(boolean wechatEnabled, boolean alipayEnabled, String wechatQrUrl, String alipayQrUrl,
-                      String paymentNotice, String contactWechat) {}
+                      String paymentNotice, String contactWechat, boolean fixedAmount) {}
 }

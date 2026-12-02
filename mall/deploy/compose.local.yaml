@@ -1,0 +1,46 @@
+name: xinghe-local
+
+services:
+  mysql:
+    image: mysql:8.4.10
+    environment:
+      MYSQL_DATABASE: xinghe_mall
+      MYSQL_USER: xinghe_app
+      MYSQL_PASSWORD: ${XINGHE_LOCAL_DB_PASSWORD:?set XINGHE_LOCAL_DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${XINGHE_LOCAL_DB_ROOT_PASSWORD:?set XINGHE_LOCAL_DB_ROOT_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+      start_period: 20s
+    restart: unless-stopped
+
+  mall:
+    build:
+      context: ..
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${XINGHE_LOCAL_PORT:-8829}:8818"
+    environment:
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      XINGHE_RECEIPT_OCR_MODEL: ${XINGHE_RECEIPT_OCR_MODEL:-qwen-vl-ocr}
+      XINGHE_RECEIPT_OCR_TIMEOUT_SECONDS: ${XINGHE_RECEIPT_OCR_TIMEOUT_SECONDS:-20}
+      SERVER_ADDRESS: 0.0.0.0
+      SPRING_PROFILES_ACTIVE: demo
+      XINGHE_DB_HOST: mysql
+      XINGHE_DB_NAME: xinghe_mall
+      XINGHE_DB_USER: xinghe_app
+      XINGHE_DB_PASSWORD: ${XINGHE_LOCAL_DB_PASSWORD:?set XINGHE_LOCAL_DB_PASSWORD}
+      XINGHE_PUBLIC_BASE_URL: http://127.0.0.1:${XINGHE_LOCAL_PORT:-8829}
+      XINGHE_UPSTREAM_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: -Xms128m -Xmx512m
+    restart: unless-stopped
+
+volumes:
+  mysql-data:

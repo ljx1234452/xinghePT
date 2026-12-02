@@ -1,0 +1,53 @@
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--innodb-buffer-pool-size=256M"]
+    environment:
+      MYSQL_DATABASE: xinghe_mall
+      MYSQL_USER: xinghe_app
+      MYSQL_PASSWORD: ${XINGHE_DB_PASSWORD:?set XINGHE_DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --user=\"$$MYSQL_USER\" --password=\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" --execute='SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  mall:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "8818:8818"
+    environment:
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      XINGHE_RECEIPT_OCR_MODEL: ${XINGHE_RECEIPT_OCR_MODEL:-qwen-vl-ocr}
+      XINGHE_RECEIPT_OCR_TIMEOUT_SECONDS: ${XINGHE_RECEIPT_OCR_TIMEOUT_SECONDS:-20}
+      SERVER_ADDRESS: 0.0.0.0
+      XINGHE_DB_HOST: mysql
+      XINGHE_DB_PORT: "3306"
+      XINGHE_DB_NAME: xinghe_mall
+      XINGHE_DB_USER: xinghe_app
+      XINGHE_DB_PASSWORD: ${XINGHE_DB_PASSWORD:?set XINGHE_DB_PASSWORD}
+      XINGHE_PLATFORM_ADMIN_USERNAME: ${XINGHE_PLATFORM_ADMIN_USERNAME:-}
+      XINGHE_PLATFORM_ADMIN_PASSWORD: ${XINGHE_PLATFORM_ADMIN_PASSWORD:-}
+      XINGHE_PUBLIC_BASE_URL: ${XINGHE_PUBLIC_BASE_URL:-http://193.112.173.77:8818}
+      XINGHE_UPSTREAM_ENABLED: ${XINGHE_UPSTREAM_ENABLED:-false}
+      XINGHE_UPSTREAM_BASE_URL: ${XINGHE_UPSTREAM_BASE_URL:-https://aiviphao.com}
+      XINGHE_UPSTREAM_SHOP_ID: ${XINGHE_UPSTREAM_SHOP_ID:-}
+      XINGHE_UPSTREAM_APP_ID: ${XINGHE_UPSTREAM_APP_ID:-}
+      XINGHE_UPSTREAM_APP_KEY: ${XINGHE_UPSTREAM_APP_KEY:-}
+      XINGHE_UPSTREAM_TIMEOUT_SECONDS: ${XINGHE_UPSTREAM_TIMEOUT_SECONDS:-15}
+      JAVA_TOOL_OPTIONS: -Xms256m -Xmx512m
+    restart: unless-stopped
+
+volumes:
+  mysql-data:

@@ -3,7 +3,7 @@ import { computed, reactive, shallowRef, watch } from 'vue'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
 import type { ProductVariant } from '../design-p0/model'
-import { buyerFields, channelNames, message, newGuestToken, orderHref, paymentInfo, placeOrder, rememberToken,
+import { buyerFields, channelNames, message, newGuestToken, newRequestId, orderHref, paymentInfo, placeOrder, rememberToken,
   rememberedToken, DigitalRequestError, type BuyerOrder, type PaymentChannel, type PaymentInfo } from './api'
 import DigitalOrderView from './DigitalOrderView.vue'
 
@@ -24,19 +24,22 @@ const channels = computed(() => {
   if (payment.value?.alipayEnabled) result.push('alipay_qr')
   return result
 })
-const maximum = computed(() => recharge.value ? Math.min(1, props.variant?.stock ?? 0) : Math.min(100, props.variant?.stock ?? 0))
+const single = computed(() => recharge.value || Boolean(payment.value?.fixedAmount))
+const maximum = computed(() => single.value ? Math.min(1, props.variant?.stock ?? 0) : Math.min(100, props.variant?.stock ?? 0))
 const total = computed(() => (props.variant?.priceCents ?? 0) * (Number(quantity.value) || 0))
 const channelSelection = shallowRef<PaymentChannel>('wechat_qr')
 const session = shallowRef<Awaited<ReturnType<typeof getCustomerSession>>>()
 let attempt: { fingerprint: string; id: string; token?: string } | undefined
 
-watch(() => props.shop, async (shop, _previous, onCleanup) => {
+watch(() => [props.shop, props.productId, props.variant?.id] as const, async ([shop, product, variant], _previous, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   loading.value = true
   error.value = ''
   try {
-    const info = await paymentInfo(shop, controller.signal)
+    payment.value = undefined
+    if (!variant) return
+    const info = await paymentInfo(shop, product, variant, controller.signal)
     if (controller.signal.aborted) return
     payment.value = info
     channelSelection.value = info.wechatEnabled ? 'wechat_qr' : 'alipay_qr'
@@ -67,7 +70,7 @@ async function submit(event: SubmitEvent) {
     if (session.value === undefined) session.value = await getCustomerSession()
     const fingerprint = (session.value ? 'customer:' : 'guest:') + JSON.stringify(input)
     if (attempt?.fingerprint !== fingerprint) {
-      attempt = { fingerprint, id: crypto.randomUUID(), token: !session.value ? newGuestToken() : undefined }
+      attempt = { fingerprint, id: newRequestId(), token: !session.value ? newGuestToken() : undefined }
     }
     const result = await placeOrder({ ...input, requestId: attempt.id, guestQueryToken: attempt.token }, session.value ?? undefined)
     if (attempt.token) rememberToken(result.number, attempt.token)
@@ -97,7 +100,7 @@ async function submit(event: SubmitEvent) {
           <input v-model="inputs[field.name]" :type="field.name.toLowerCase().includes('email') ? 'email' : 'text'"
             :required="field.required" :placeholder="field.placeholder" maxlength="512" />
         </label>
-        <label v-if="!recharge">数量
+        <label v-if="!single">数量
           <input v-model.number="quantity" type="number" inputmode="numeric" min="1" :max="maximum" required />
         </label>
         <p class="digital-purchase-total">应付 <strong>{{ formatPrice(total) }}</strong></p>

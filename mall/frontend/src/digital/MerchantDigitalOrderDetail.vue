@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, shallowRef } from 'vue'
 import { formatPrice } from '../format-price'
+import ReceiptImageInput from './ReceiptImageInput.vue'
 import type { MerchantSession } from '../product-api'
-import { channelNames, merchant, message, modeNames, statusLabels, type DeliveryMode, type MerchantOrder } from './api'
+import { channelNames, merchant, message, modeNames, paymentIssueNames, statusLabels, type DeliveryMode, type MerchantOrder, type PaymentReceipt, type PaymentReview, type ReceiptCandidate } from './api'
 
 const props = defineProps<{ session: MerchantSession; number: string; upstreamEnabled: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -15,6 +16,24 @@ const deliveryNote = shallowRef('')
 const evidence = shallowRef('')
 const outcome = shallowRef<'not_charged' | 'refunded'>('not_charged')
 const verification = shallowRef('')
+const payment = shallowRef<PaymentReview>()
+const receivedAt = shallowRef('')
+const payerLabel = shallowRef('')
+const received = shallowRef('')
+const qrId = shallowRef('')
+const proofImage = shallowRef<string>()
+const proofRevision = shallowRef(0)
+const proofPending = shallowRef(false)
+const proofPreview = shallowRef<{ key: string; url: string }>()
+const previewPending = shallowRef(false)
+const refundReference = shallowRef('')
+const refundKey = shallowRef('')
+const refundCandidates = computed(() => payment.value?.receipts.filter(item => item.outcome === 'late') ?? [])
+const orderPath = computed(() => 'digital-orders/' + encodeURIComponent(props.number))
+const needReceipt = computed(() => Boolean(order.value?.paymentQrLabel) && order.value?.status === 'paid_pending_confirm')
+const canRecordAdditional = computed(() => Boolean(payment.value?.attempts.length && (
+  order.value?.status === 'cancelled' || order.value?.confirmedPaidAt
+)))
 const canConfirm = computed(() => order.value?.status === 'paid_pending_confirm' || order.value?.status === 'fulfill_failed')
 const recharge = computed(() => order.value?.deliveryKind === 'direct_recharge')
 const availableModes = computed<DeliveryMode[]>(() => [
@@ -36,12 +55,74 @@ async function load() {
   try {
     order.value = await merchant<MerchantOrder>(props.session, 'digital-orders/' + encodeURIComponent(props.number))
     mode.value = order.value.deliveryMode
+    await loadPayment()
+    if (needReceipt.value && !received.value) received.value = (order.value.totalCents / 100).toFixed(2)
+  } catch (cause) { error.value = message(cause) }
+  finally { busy.value = false }
+}
+
+async function loadPayment() {
+  payment.value = await merchant<PaymentReview>(props.session, orderPath.value + '/payment-review')
+  qrId.value ||= payment.value.currentQrId ?? ''
+  if (!refundCandidates.value.some(receipt => receipt.receiptKey === refundKey.value)) {
+    refundKey.value = refundCandidates.value[0]?.receiptKey ?? ''
+  }
+}
+
+function receiptInput() {
+  return {
+    receivedAt: receivedAt.value, receivedCents: Math.round(Number(received.value) * 100),
+    qrId: qrId.value, payerLabel: payerLabel.value.trim(), proofImageUrl: proofImage.value,
+  }
+}
+
+function applyRecognition(candidate: ReceiptCandidate) {
+  if (candidate.receivedAt !== null) receivedAt.value = candidate.receivedAt
+  if (candidate.receivedCents !== null) received.value = (candidate.receivedCents / 100).toFixed(2)
+  if (candidate.payerLabel) payerLabel.value = candidate.payerLabel
+}
+
+async function showProof(key: string) {
+  if (proofPreview.value?.key === key) {
+    proofPreview.value = undefined
+    return
+  }
+  previewPending.value = true
+  error.value = ''
+  try {
+    const result = await merchant<{ imageUrl: string }>(
+      props.session, orderPath.value + '/receipts/' + encodeURIComponent(key) + '/proof')
+    proofPreview.value = { key, url: result.imageUrl }
+  } catch (cause) { error.value = message(cause) }
+  finally { previewPending.value = false }
+}
+
+function receiptLabel(receipt: PaymentReceipt) {
+  const when = receipt.receivedAt?.replace('T', ' ') || receipt.legacyTransactionNo
+  return [when, formatPrice(receipt.receivedCents), receipt.payerLabel].filter(Boolean).join(' · ')
+}
+
+async function paymentUpdate(endpoint: 'late-payment' | 'late-refund') {
+  if (busy.value || (endpoint === 'late-payment' && proofPending.value)) return
+  busy.value = true
+  error.value = ''
+  try {
+    const payload = endpoint === 'late-payment' ? receiptInput() : {
+      receiptKey: refundKey.value, refundReference: refundReference.value.trim(),
+    }
+    payment.value = await merchant<PaymentReview>(props.session, orderPath.value + '/' + endpoint, 'POST', payload)
+    refundKey.value = refundCandidates.value[0]?.receiptKey ?? ''
+    if (endpoint === 'late-payment') {
+      receivedAt.value = payerLabel.value = received.value = ''
+      proofImage.value = undefined
+      proofRevision.value++
+    } else refundReference.value = ''
   } catch (cause) { error.value = message(cause) }
   finally { busy.value = false }
 }
 
 async function action(name: string, payload?: unknown, digitalPath = false) {
-  if (busy.value) return
+  if (busy.value || (name === 'confirm-and-deliver' && proofPending.value)) return
   busy.value = true
   error.value = ''
   try {
@@ -51,6 +132,12 @@ async function action(name: string, payload?: unknown, digitalPath = false) {
     deliveryNote.value = ''
     evidence.value = ''
     verification.value = ''
+    if (name === 'confirm-and-deliver') {
+      receivedAt.value = received.value = payerLabel.value = ''
+      proofImage.value = undefined
+      proofRevision.value++
+    }
+    await loadPayment()
     emit('changed')
   } catch (cause) { error.value = message(cause) }
   finally { busy.value = false }
@@ -82,6 +169,10 @@ onMounted(load)
         <dt>状态</dt><dd>{{ order.status === 'delivered' && recharge ? '已充值' : statusLabels[order.status] }}</dd>
         <dt>买家</dt><dd>{{ order.buyerPhone }}</dd>
         <dt>收款</dt><dd>{{ channelNames[order.paymentChannel] }} {{ formatPrice(order.totalCents) }}</dd>
+        <template v-if="order.paymentQrLabel"><dt>当前收款码</dt><dd>{{ order.paymentQrLabel }}</dd></template>
+        <template v-if="order.buyerMarkedPaidAt">
+          <dt>买家报付款</dt><dd>{{ new Date(order.buyerMarkedPaidAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}</dd>
+        </template>
         <dt>履约</dt><dd>{{ modeNames[order.deliveryMode] }}</dd>
         <template v-for="(value, key) in order.buyerInputs" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></template>
         <template v-if="order.upstreamRequestNo">
@@ -101,8 +192,61 @@ onMounted(load)
         </template>
         <template v-if="order.deliverySecret"><dt>交付内容</dt><dd class="digital-pre">{{ order.deliverySecret }}</dd></template>
       </dl>
+      <div v-if="payment?.reports.length" class="digital-operation">
+        <h3>支付问题</h3>
+        <ul>
+          <li v-for="report in payment.reports" :key="report.label + report.reason + report.reportedAt">
+            {{ report.label }} · {{ paymentIssueNames[report.reason] }} × {{ report.count }}
+          </li>
+        </ul>
+      </div>
+      <div v-if="payment?.receipts.length" class="digital-operation">
+        <h3>已登记到账</h3>
+        <ul>
+          <li v-for="receipt in payment.receipts" :key="receipt.receiptKey">
+            {{ receiptLabel(receipt) }}
+            · {{ { confirmed: '已核款', late: receipt.extraPayment ? '重复付款待退款' : '迟付待退款', refunded: '已退款' }[receipt.outcome] }}
+            {{ receipt.refundReference }}
+            <button v-if="receipt.hasProof" type="button" class="button secondary" :disabled="previewPending"
+              @click="showProof(receipt.receiptKey)">{{ proofPreview?.key === receipt.receiptKey ? '收起截图' : '查看截图' }}</button>
+            <p v-if="proofPreview?.key === receipt.receiptKey"><img :src="proofPreview.url" alt="收款留证截图" style="max-width: 100%" /></p>
+          </li>
+        </ul>
+      </div>
+      <form v-if="canRecordAdditional" class="digital-fields digital-operation"
+        @submit.prevent="paymentUpdate('late-payment')">
+        <h3>{{ order.status === 'cancelled' ? '登记关单后到账' : '登记重复付款' }}</h3>
+        <ReceiptImageInput :key="proofRevision" :session="session" :order-path="orderPath" :disabled="busy"
+          @image="proofImage = $event" @recognized="applyRecognition" @pending="proofPending = $event" />
+        <label>实际收款码 <select v-model="qrId" required>
+          <option v-for="attempt in payment?.attempts" :key="attempt.id" :value="attempt.id">{{ attempt.label }}</option>
+        </select></label>
+        <label>到账时间（北京时间，含秒） <input v-model="receivedAt" type="datetime-local" step="1" required /></label>
+        <label>脱敏付款人（选填） <input v-model.trim="payerLabel" maxlength="40" placeholder="例如 **涛" /></label>
+        <label>实收金额（元） <input v-model="received" type="number" min="0.01" step="0.01" required /></label>
+        <button class="button secondary" type="submit" :disabled="busy || proofPending">登记额外到账</button>
+      </form>
+      <form v-if="refundCandidates.length" class="digital-fields digital-operation"
+        @submit.prevent="paymentUpdate('late-refund')">
+        <label>已在支付宝退款的到账记录 <select v-model="refundKey" required>
+          <option v-for="receipt in refundCandidates" :key="receipt.receiptKey"
+            :value="receipt.receiptKey">{{ receiptLabel(receipt) }}</option>
+        </select></label>
+        <label>退款备注（选填） <input v-model.trim="refundReference" maxlength="80" /></label>
+        <button class="button secondary" type="submit" :disabled="busy">记录退款结果</button>
+      </form>
       <form v-if="canConfirm" class="digital-fields digital-operation"
-        @submit.prevent="action('confirm-and-deliver', { mode: selectedMode, manualSecret: secret, manualNote: deliveryNote })">
+        @submit.prevent="action('confirm-and-deliver', { mode: selectedMode, manualSecret: secret, manualNote: deliveryNote, payment: needReceipt ? receiptInput() : undefined })">
+        <template v-if="needReceipt">
+          <ReceiptImageInput :key="proofRevision" :session="session" :order-path="orderPath" :disabled="busy"
+            @image="proofImage = $event" @recognized="applyRecognition" @pending="proofPending = $event" />
+          <label>实际收款码 <select v-model="qrId" required>
+            <option v-for="attempt in payment?.attempts" :key="attempt.id" :value="attempt.id">{{ attempt.label }}</option>
+          </select></label>
+          <label>到账时间（北京时间，含秒） <input v-model="receivedAt" type="datetime-local" step="1" required /></label>
+          <label>脱敏付款人（选填） <input v-model.trim="payerLabel" maxlength="40" placeholder="例如 **涛" /></label>
+          <label>实收金额（元） <input v-model="received" type="number" min="0.01" step="0.01" required /></label>
+        </template>
         <label>发货方式
           <select :value="selectedMode" @change="mode = ($event.target as HTMLSelectElement).value as DeliveryMode">
             <option v-for="item in availableModes" :key="item" :value="item">{{ modeNames[item] }}</option>
@@ -110,7 +254,7 @@ onMounted(load)
         </label>
         <label v-if="selectedMode === 'manual' && !recharge">交付卡密 <textarea v-model="secret" required rows="4" maxlength="12000" /></label>
         <label v-if="selectedMode !== 'upstream_api'">买家可见说明 <textarea v-model="deliveryNote" rows="2" maxlength="4000" /></label>
-        <button type="submit" class="button primary" :disabled="busy">
+        <button type="submit" class="button primary" :disabled="busy || proofPending">
           {{ order.status === 'fulfill_failed' ? '改用所选方式履约' : '确认收款并发货' }}
         </button>
       </form>

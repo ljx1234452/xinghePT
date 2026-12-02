@@ -1,3 +1,4 @@
+import { newRequestId } from '../request-id'
 /**
  * 未登录加购断点续传辅助模块（基于 sessionStorage）。
  * 流程：商品页未登录点击加购 -> savePendingCart 暂存意图并跳转 #add-to-cart 登录 ->
@@ -44,7 +45,7 @@ export const savePendingCart = (input: CartDraft) => sessionStorage.setItem(pend
 export function readPendingCart(shop: string, product: string) {
   const input = read(pendingKey, shop, product)
   if (input && !input.requestId) {
-    input.requestId = crypto.randomUUID()
+    input.requestId = newRequestId()
     savePendingCart(input)
   }
   return input
