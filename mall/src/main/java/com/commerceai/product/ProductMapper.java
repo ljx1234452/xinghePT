@@ -40,7 +40,9 @@ public interface ProductMapper {
                     </otherwise>
                 </choose>
                 published = #{product.published}, image_url = #{product.imageUrl},
-                description = #{product.description}, updated_at =
+                description = #{product.description}, product_type = #{product.productType},
+                category_name = #{product.categoryName}, warranty_tag = #{product.warrantyTag},
+                usage_guide = #{product.usageGuide}, delivery_mode = #{product.deliveryMode}, updated_at =
             """ + NEXT_VERSION + " WHERE tenant_id = #{tenantId} AND id = #{product.id}";
     String UPDATE_PUBLICATION = "UPDATE product SET published = #{published}, updated_at = "
             + NEXT_VERSION + " WHERE tenant_id = #{tenantId} AND id = #{id}";
@@ -57,15 +59,20 @@ public interface ProductMapper {
     long allocatedProductNumber(@Param("tenantId") String tenantId);
 
     @Insert("""
-            INSERT INTO product (id, tenant_id, product_no, name, price_cents, stock, published, image_url, description, updated_at)
+            INSERT INTO product (id, tenant_id, product_no, name, price_cents, stock, published, image_url, description,
+                                 updated_at, product_type, category_name, warranty_tag, usage_guide, delivery_mode)
             VALUES (#{product.id}, #{tenantId}, #{product.productNo}, #{product.name}, #{product.priceCents},
                     #{product.stock}, #{product.published}, #{product.imageUrl}, #{product.description},
-                    #{product.updatedAt})
+                    #{product.updatedAt}, #{product.productType}, #{product.categoryName}, #{product.warrantyTag},
+                    #{product.usageGuide}, #{product.deliveryMode})
             """)
     void insert(@Param("tenantId") String tenantId, @Param("product") Product product);
 
-    @Select("""
-            SELECT id, name, price_cents, stock, published, image_url, description, updated_at, product_no FROM product
+    String PRODUCT_COLUMNS = "id, name, price_cents, stock, published, image_url, description, updated_at, product_no,"
+            + " product_type, category_name, warranty_tag, usage_guide, delivery_mode";
+
+    @Select("SELECT " + PRODUCT_COLUMNS + " " + """
+             FROM product
             WHERE tenant_id = #{tenantId}
             ORDER BY updated_at DESC, created_at DESC, id DESC
             """)
@@ -74,18 +81,21 @@ public interface ProductMapper {
     @Select("""
             SELECT p.id, p.name, p.price_cents, p.stock, p.published, p.image_url, p.description, p.updated_at,
                    COALESCE((SELECT MAX(v.price_cents) FROM product_variant v WHERE v.product_id = p.id), p.price_cents)
-                       AS max_price_cents
+                       AS max_price_cents, p.product_type, p.category_name, p.warranty_tag
             FROM product p
             WHERE p.tenant_id = #{tenantId} AND p.published = TRUE
             ORDER BY p.updated_at DESC, p.created_at DESC, p.id DESC
             """)
     List<PublicCatalogProduct> findPublishedByTenant(@Param("tenantId") String tenantId);
 
-    @Select("""
-            SELECT id, name, price_cents, stock, published, image_url, description, updated_at, NULL AS product_no FROM product
+    @Select("SELECT " + PRODUCT_COLUMNS + " " + """
+             FROM product
             WHERE tenant_id = #{tenantId} AND id = #{id} AND published = TRUE
             """)
     Optional<Product> findPublishedProduct(@Param("tenantId") String tenantId, @Param("id") String id);
+
+    @Select("SELECT " + PRODUCT_COLUMNS + " FROM product WHERE tenant_id = #{tenantId} AND id = #{id}")
+    Optional<Product> findProduct(@Param("tenantId") String tenantId, @Param("id") String id);
 
     @Update("<script>" + UPDATE_FIELDS + "</script>")
     int update(@Param("tenantId") String tenantId, @Param("product") Product product);
@@ -122,7 +132,8 @@ public interface ProductMapper {
     Optional<WriteState> lockWriteState(@Param("tenantId") String tenantId, @Param("id") String id);
 
     @Select("""
-            SELECT v.id, v.name, v.price_cents, v.stock, v.image_url
+            SELECT v.id, v.name, v.price_cents, v.stock, v.image_url, v.warranty_tag, v.badge_text,
+                   v.delivery_mode, v.delivery_kind, v.upstream_code, v.upstream_race, v.upstream_sku_json, v.buyer_fields_json
             FROM product_variant v JOIN product p ON p.id = v.product_id
             WHERE p.tenant_id = #{tenantId} AND p.id = #{productId}
             ORDER BY v.position, v.id
@@ -143,7 +154,8 @@ public interface ProductMapper {
                 UNION ALL
                 SELECT order_number, product_id, variant_id, quantity FROM mall_order_line WHERE product_id = #{productId}
             ) i JOIN mall_order o ON o.number = i.order_number
-            WHERE i.product_id = #{productId} AND o.shop_id = #{tenantId} AND o.status = 'pending'
+            WHERE i.product_id = #{productId} AND o.shop_id = #{tenantId}
+              AND (o.status = 'pending' OR (o.order_type = 'digital' AND o.status IN ('unpaid', 'paid_pending_confirm')))
             GROUP BY i.variant_id
             """)
     List<PendingQuantity> pendingOrderQuantities(@Param("tenantId") String tenantId, @Param("productId") String productId);
@@ -157,8 +169,11 @@ public interface ProductMapper {
     void deleteVariants(@Param("tenantId") String tenantId, @Param("productId") String productId);
 
     @Insert("""
-            INSERT INTO product_variant (id, product_id, name, price_cents, stock, image_url, position)
-            SELECT #{variant.id}, id, #{variant.name}, #{variant.priceCents}, #{variant.stock}, #{variant.imageUrl}, #{position}
+            INSERT INTO product_variant (id, product_id, name, price_cents, stock, image_url, position,
+                    warranty_tag, badge_text, delivery_mode, delivery_kind, upstream_code, upstream_race, upstream_sku_json, buyer_fields_json)
+            SELECT #{variant.id}, id, #{variant.name}, #{variant.priceCents}, #{variant.stock}, #{variant.imageUrl}, #{position},
+                   #{variant.warrantyTag}, #{variant.badgeText}, #{variant.deliveryMode}, #{variant.deliveryKind},
+                   #{variant.upstreamCode}, #{variant.upstreamRace}, #{variant.upstreamSkuJson}, #{variant.buyerFieldsJson}
             FROM product WHERE tenant_id = #{tenantId} AND id = #{productId}
             """)
     void insertVariant(@Param("tenantId") String tenantId, @Param("productId") String productId,

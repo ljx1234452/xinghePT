@@ -36,7 +36,7 @@ class PublicCatalogCache {
     private static final Duration GENERATION_TTL = Duration.ofHours(1);
     private static final int MAX_PAYLOAD_BYTES = 1024 * 1024;
     private static final TypeReference<List<PublicCatalogProduct>> PRODUCT_LIST = new TypeReference<>() {};
-    private static final TypeReference<Product> PRODUCT = new TypeReference<>() {};
+    private static final TypeReference<PublicProductDetail> PRODUCT = new TypeReference<>() {};
 
     private final StringRedisTemplate redis;
     private final JsonMapper json;
@@ -53,7 +53,7 @@ class PublicCatalogCache {
         return get(shop, "list", PRODUCT_LIST, load);
     }
 
-    Product product(String shop, String id, Supplier<Product> load) {
+    PublicProductDetail product(String shop, String id, Supplier<PublicProductDetail> load) {
         if (id.length() > 36) return load.get();
         return get(shop, "product:" + id, PRODUCT, load);
     }

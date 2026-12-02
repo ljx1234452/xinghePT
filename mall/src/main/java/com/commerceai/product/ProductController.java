@@ -90,9 +90,9 @@ public class ProductController {
     }
 
     @GetMapping("/api/shops/{shopId}/products/{id}")
-    public Product shopProduct(@PathVariable String shopId, @PathVariable String id) {
+    public PublicProductDetail shopProduct(@PathVariable String shopId, @PathVariable String id) {
         PublicShop shop = platform.requirePublicShop(shopId);
-        Supplier<Product> load = () -> products.getForShop(shop.id(), id);
+        Supplier<PublicProductDetail> load = () -> PublicProductDetail.from(products.getForShop(shop.id(), id));
         return catalogCache.map(cache -> cache.product(shop.id(), id, load)).orElseGet(load);
     }
 

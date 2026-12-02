@@ -77,7 +77,7 @@ async function submit() {
   <button type="button" class="back text" @click="emit('back')">‹ {{ pricedItems ? '返回购物车' : '返回商品详情' }}</button>
   <header class="heading">
     <h1>确认订单</h1>
-    <span class="test-tag">测试下单，无需付款</span>
+    <span class="test-tag">无需付款</span>
   </header>
   <form class="checkout-grid" @submit.prevent="submit">
     <section class="card form-panel" aria-labelledby="delivery-title">
@@ -126,7 +126,7 @@ async function submit() {
       </div>
       <div class="receipt-total"><span>商品总额</span><strong class="numeric">{{ amount(total) }}</strong></div>
       <p v-if="problem" class="feedback warning" role="alert">{{ problem }}</p>
-      <button type="submit" class="button primary full" :disabled="saved || busy || (!pricedItems && available === 0)">{{ busy ? '正在提交…' : priceChanged ? '确认新价格并提交' : '提交测试订单' }}</button>
+      <button type="submit" class="button primary full" :disabled="saved || busy || (!pricedItems && available === 0)">{{ busy ? '正在提交…' : priceChanged ? '确认新价格并提交' : '提交订单' }}</button>
     </section>
   </form>
 </template>

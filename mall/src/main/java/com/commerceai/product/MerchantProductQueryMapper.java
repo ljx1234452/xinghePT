@@ -93,12 +93,6 @@ public interface MerchantProductQueryMapper {
                            @Param("published") Boolean published, @Param("sort") String sort,
                            @Param("pageSize") int pageSize, @Param("offset") long offset);
 
-    @Select("""
-            SELECT id, name, price_cents, stock, published, image_url, description, updated_at, product_no
-            FROM product WHERE tenant_id = #{tenantId} AND id = #{id}
-            """)
-    Optional<DetailRow> findProduct(@Param("tenantId") String tenantId, @Param("id") String id);
-
     @Select("SELECT image_url FROM product WHERE tenant_id = #{tenantId} AND id = #{id}")
     Optional<String> findCover(@Param("tenantId") String tenantId, @Param("id") String id);
 
@@ -117,8 +111,6 @@ public interface MerchantProductQueryMapper {
     record PageRow(String id, String name, int priceCents, int stock, boolean published, boolean hasCover,
                    Instant updatedAt, int maxPriceCents, int variantCount, int outOfStockVariantCount, long productNo) {}
 
-    record DetailRow(String id, String name, int priceCents, int stock, boolean published, String imageUrl,
-                     String description, Instant updatedAt, long productNo) {}
 
     record OutOfStockRow(String id, String name, int stock, boolean published, Instant updatedAt) {}
 }

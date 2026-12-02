@@ -13,6 +13,7 @@ const props = defineProps<{
   products: Product[]
   keyword: string
   inStock: boolean
+  category?: string
   loading: boolean
   error?: string
   detailHref: (id: string) => string
@@ -22,6 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   search: [keyword: string]
   stock: [inStock: boolean]
+  category: [category?: string]
   retry: []
 }>()
 
@@ -29,9 +31,14 @@ const searchText = shallowRef(props.keyword)
 const searchInput = useTemplateRef<HTMLInputElement>('searchInput')
 const shopInitial = computed(() => Array.from(props.shopName)[0] ?? '')
 const searchTerm = computed(() => searchText.value.trim().toLocaleLowerCase('zh-CN'))
+function productCategory(product: Product) {
+  return product.productType === 'digital' ? product.categoryName || 'AI 会员' : '常规商品'
+}
+const categories = computed(() => [...new Set(props.products.map(productCategory))])
 // 在前端对本店已上架目录执行实时关键词与“仅看有货”组合过滤，无需每次按键重刷接口
 const visibleProducts = computed(() => props.products.filter(product =>
-  (!props.inStock || product.stock > 0) && product.name.toLocaleLowerCase('zh-CN').includes(searchTerm.value),
+  (!props.category || productCategory(product) === props.category)
+  && (!props.inStock || product.stock > 0) && product.name.toLocaleLowerCase('zh-CN').includes(searchTerm.value),
 ))
 
 watch(() => props.keyword, keyword => {
@@ -51,6 +58,7 @@ function updateStock(event: Event) {
 async function clearFilters() {
   searchText.value = ''
   emit('stock', false)
+  emit('category', undefined)
   await nextTick()
   searchInput.value?.focus({ preventScroll: true })
 }
@@ -64,10 +72,16 @@ async function clearFilters() {
       <a v-if="contactHref" class="button secondary shop-contact" :href="contactHref">联系商家</a>
     </header>
 
+    <div class="catalog-layout" :class="{ 'has-categories': categories.length }">
+      <nav v-if="categories.length" class="catalog-categories" aria-label="商品分类">
+        <button type="button" :aria-pressed="!category" @click="emit('category', undefined)">全部商品</button>
+        <button v-for="name in categories" :key="name" type="button" :aria-pressed="category === name"
+          @click="emit('category', name)">{{ name }}</button>
+      </nav>
     <section class="shop-catalog" aria-labelledby="public-catalog-title" :aria-busy="loading">
       <div class="catalog-toolbar">
         <div class="catalog-heading">
-          <h2 id="public-catalog-title">全部商品</h2>
+          <h2 id="public-catalog-title">{{ category || '全部商品' }}</h2>
           <span v-if="!loading && !error && products.length" class="catalog-count" role="status">{{ visibleProducts.length }} 件</span>
         </div>
 
@@ -102,20 +116,45 @@ async function clearFilters() {
             </span>
             <span class="product-meta">
               <span class="product-name">{{ product.name }}</span>
+              <span v-if="product.warrantyTag" class="catalog-warranty">{{ product.warrantyTag }}</span>
               <span class="product-facts">
                 <strong class="product-price">{{ priceRangeLabel(product) }}</strong>
                 <span v-if="product.stock <= 0" class="product-unavailable">暂时缺货</span>
+                <span v-else class="catalog-in-stock">有货</span>
               </span>
             </span>
+            <span class="catalog-open">查看详情</span>
           </a>
         </li>
       </ul>
     </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .shop-contact { margin-inline-start: auto; }
+.catalog-layout.has-categories { display: grid; grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.catalog-categories { display: flex; flex-direction: column; gap: .3rem; padding: .65rem; margin-top: 1.25rem; border: 1px solid #d9e3f0; border-radius: .8rem; }
+.catalog-categories button { min-height: 42px; padding: .45rem .65rem; border: 1px solid transparent; border-radius: .45rem; text-align: start; background: #fff; color: #203550; font: inherit; cursor: pointer; }
+.catalog-categories button[aria-pressed=true] { background: #e9f1ff; color: #234b8c; border-color: #c8dbf8; font-weight: 700; }
+.catalog-layout :deep(.public-product-grid) { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.catalog-layout :deep(.product-card) { display: grid; grid-template-columns: 4rem minmax(0, 1fr) auto; gap: .8rem; align-items: center; padding: .65rem .5rem; min-height: 5rem; border-radius: 0; border-width: 0 0 1px; box-shadow: none; }
+.catalog-layout :deep(.product-media) { width: 4rem; height: 4rem; border-radius: .4rem; }
+.catalog-layout :deep(.product-meta) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: 0; gap: .3rem .7rem; }
+.catalog-layout :deep(.product-name) { min-height: auto; -webkit-line-clamp: initial; overflow-wrap: anywhere; }
+.catalog-warranty { grid-column: 1; grid-row: 2; font-size: .82rem; color: #254d8d; }
+.catalog-layout :deep(.product-facts) { grid-column: 2; grid-row: 1 / span 2; white-space: nowrap; }
+.catalog-in-stock, .catalog-open { font-size: .84rem; color: #50617b; }
+.catalog-open { color: #254d8d; white-space: nowrap; }
+@media (max-width: 650px) {
+  .catalog-layout.has-categories { display: block; }
+  .catalog-categories { flex-direction: row; overflow-x: auto; margin-top: .7rem; padding: .35rem; }
+  .catalog-categories button { flex: 0 0 auto; white-space: nowrap; }
+  .catalog-layout :deep(.product-card) { grid-template-columns: 3.2rem minmax(0, 1fr); }
+  .catalog-layout :deep(.product-media) { width: 3.2rem; height: 3.2rem; }
+  .catalog-open { display: none; }
+}
 .public-shop { width: 100%; max-width: 1200px; min-width: 0; margin-inline: auto; }
 .shop-sign {
   position: relative;

@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -54,7 +55,8 @@ public class ProductService {
         if (request.variants() != null && request.variants().stream().anyMatch(variant -> variant.id() != null)) {
             throw badRequest("新增商品不可使用已有款式 ID");
         }
-        Product product = fromRequest(UUID.randomUUID().toString(), request);
+        Product product = fromRequest(UUID.randomUUID().toString(), request, null, List.of());
+        validateDigitalProduct(product, product.variants());
         // UPSERT 在整个商品与款式写入期间持有当前店铺序号行锁，保证店铺内编号连续无冲突
         // The upsert holds the shop's counter row lock through the product and variant writes.
         mapper.advanceProductNumber(tenantId);
@@ -80,10 +82,16 @@ public class ProductService {
      * 更新商品主表并重建款式集合 -> 若更新前后任一状态为已上架则触发公开目录缓存失效。
      */
     private Product updateProduct(String tenantId, String id, CreateProductRequest request, Instant version) {
-        Product product = fromRequest(id, request);
         var current = mapper.lockWriteState(tenantId, id).orElseThrow(ProductService::productNotFound);
         if (version != null && !version.equals(current.updatedAt())) throw productConflict();
         if (request.variants() != null) validateVariantOwnership(tenantId, id, request.variants());
+        Product previous = mapper.findProduct(tenantId, id).orElseThrow(ProductService::productNotFound);
+        List<ProductVariant> previousVariants = mapper.findVariants(tenantId, id);
+        Product product = fromRequest(id, request, previous, previousVariants);
+        if (!product.productType().equals(previous.productType()) && !mapper.pendingOrderQuantities(tenantId, id).isEmpty()) {
+            throw badRequest("请先处理未完成订单，再修改商品类型");
+        }
+        validateDigitalProduct(product, product.variants() == null ? previousVariants : product.variants());
         preservePendingOrderStock(tenantId, id, product);
         int updated = version == null ? mapper.update(tenantId, product) : mapper.updateIfCurrent(tenantId, product, version);
         if (updated == 0) {
@@ -101,8 +109,7 @@ public class ProductService {
 
         var state = mapper.findWriteState(tenantId, id).orElseThrow(ProductService::productNotFound);
         if (current.published() || state.published()) events.publishEvent(new PublicCatalogChanged(tenantId));
-        return new Product(product.id(), product.name(), state.priceCents(), state.stock(), state.published(),
-                product.imageUrl(), product.description(), state.updatedAt(), variants, state.productNo());
+        return product.withDetails(state.priceCents(), state.stock(), state.published(), state.updatedAt(), variants, state.productNo());
     }
 
     /** 校验编辑请求中携带 ID 的款式均属于当前租户下的目标商品，防止跨商品篡改或复用外部款式 ID。 */
@@ -155,11 +162,12 @@ public class ProductService {
     public Product getForShop(String tenantId, String id) {
         Product product = mapper.findPublishedProduct(tenantId, id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "商品暂不可用"));
-        return new Product(product.id(), product.name(), product.priceCents(), product.stock(), product.published(),
-                product.imageUrl(), product.description(), product.updatedAt(), mapper.findVariants(tenantId, id), null);
+        return product.withDetails(product.priceCents(), product.stock(), product.published(), product.updatedAt(),
+                mapper.findVariants(tenantId, id), null);
     }
 
     public void setPublished(String tenantId, String id, boolean published) {
+        if (published) validatePublication(tenantId, id);
         if (mapper.updatePublished(tenantId, id, published) == 0) {
             throw productNotFound();
         }
@@ -169,6 +177,7 @@ public class ProductService {
     /** 带乐观锁版本校验的单品上下架切换。 */
     @Transactional
     public void setPublished(String tenantId, String id, boolean published, String version) {
+        if (published) validatePublication(tenantId, id);
         if (mapper.updatePublishedIfCurrent(tenantId, id, published, parseVersion(version)) == 0) {
             if (mapper.findWriteState(tenantId, id).isPresent()) throw productConflict();
             throw productNotFound();
@@ -206,6 +215,7 @@ public class ProductService {
         // 每件商品独立提交，单条冲突或异常不会回滚同批次已成功的其他商品
         // Each item commits independently so one failed write does not undo other products.
         try {
+            if (published) validatePublication(tenantId, id);
             if (mapper.updateBatchPublication(tenantId, id, published, version, onlyOutOfStock) != 0) {
                 events.publishEvent(new PublicCatalogChanged(tenantId));
                 return new ProductPublicationBatch.Outcome(id, "saved");
@@ -214,6 +224,8 @@ public class ProductService {
                     .map(state -> state.published() == published || (onlyOutOfStock && state.stock() != 0) ? "skipped" : "conflict")
                     .orElse("missing");
             return new ProductPublicationBatch.Outcome(id, outcome);
+        } catch (ResponseStatusException exception) {
+            return new ProductPublicationBatch.Outcome(id, "failed");
         } catch (DataAccessException exception) {
             LOG.warn("Publication batch could not update an item", exception);
             return new ProductPublicationBatch.Outcome(id, "failed");
@@ -237,9 +249,14 @@ public class ProductService {
     }
 
     /** 将请求 DTO 归一化为内部商品对象：以元转分（{@code movePointRight(2)}）无损换算金额，汇总多款式最低价与总库存并校验封面图。 */
-    private static Product fromRequest(String id, CreateProductRequest request) {
+    private static Product fromRequest(String id, CreateProductRequest request, Product previous, List<ProductVariant> previousVariants) {
         if (!request.isPricingComplete()) throw badRequest("单款商品须填写售价和库存");
-        List<ProductVariant> variants = request.variants() == null ? null : normalizeVariants(request.variants());
+        String type = option(request.productType(), previous == null ? "physical" : previous.productType(),
+                Set.of("physical", "digital"), "商品类型无效");
+        String mode = option(request.deliveryMode(), previous == null ? "upstream_api" : previous.deliveryMode(),
+                Set.of("upstream_api", "local_pool", "manual"), "发货方式无效");
+        List<ProductVariant> variants = request.variants() == null ? null
+                : normalizeVariants(request.variants(), previousVariants, mode);
         boolean hasVariants = variants != null && !variants.isEmpty();
         int priceCents = hasVariants ? variants.stream().mapToInt(ProductVariant::priceCents).min().orElseThrow()
                 : request.price().movePointRight(2).intValueExact();
@@ -248,10 +265,13 @@ public class ProductService {
         String description = request.description() == null ? "" : request.description().strip();
         return new Product(id, request.name(), priceCents, (int) stock, request.published(),
                 ProductCover.normalize(request.imageUrl()), description, Instant.now().truncatedTo(ChronoUnit.MICROS),
-                variants, null);
+                variants, null, type, textOr(request.categoryName(), previous == null ? "AI 会员" : previous.categoryName()),
+                textOr(request.warrantyTag(), previous == null ? "" : previous.warrantyTag()),
+                textOr(request.usageGuide(), previous == null ? null : previous.usageGuide()), mode);
     }
 
-    private static List<ProductVariant> normalizeVariants(List<CreateProductRequest.VariantRequest> requests) {
+    private static List<ProductVariant> normalizeVariants(List<CreateProductRequest.VariantRequest> requests,
+                                                           List<ProductVariant> previousVariants, String defaultMode) {
         var names = new HashSet<String>();
         var ids = new HashSet<String>();
         var variants = new ArrayList<ProductVariant>(requests.size());
@@ -267,10 +287,54 @@ public class ProductService {
             } catch (ProductCover.InvalidCoverException ignored) {
                 throw badRequest("第 " + (variants.size() + 1) + " 个款式的照片须为 1 MB 以内的 JPG、PNG 或 WebP 图片");
             }
+            var previous = previousVariants.stream().filter(item -> id.equals(item.id())).findFirst().orElse(null);
+            String mode = option(request.deliveryMode(), previous == null ? defaultMode : previous.deliveryMode(),
+                    Set.of("upstream_api", "local_pool", "manual"), "规格发货方式无效");
+            String kind = option(request.deliveryKind(), previous == null ? "card_secret" : previous.deliveryKind(),
+                    Set.of("card_secret", "direct_recharge"), "规格交付类型无效");
             variants.add(new ProductVariant(id, request.name(), request.price().movePointRight(2).intValueExact(),
-                    request.stock(), image));
+                    request.stock(), image, textOr(request.warrantyTag(), previous == null ? "" : previous.warrantyTag()),
+                    textOr(request.badgeText(), previous == null ? "" : previous.badgeText()), mode, kind,
+                    textOr(request.upstreamCode(), previous == null ? null : previous.upstreamCode()),
+                    textOr(request.upstreamRace(), previous == null ? null : previous.upstreamRace()),
+                    DigitalProductFields.normalizedSku(textOr(request.upstreamSkuJson(), previous == null ? null : previous.upstreamSkuJson())),
+                    DigitalProductFields.normalizedFields(textOr(request.buyerFieldsJson(), previous == null ? null : previous.buyerFieldsJson()))));
         }
         return List.copyOf(variants);
+    }
+
+    private void validatePublication(String tenantId, String id) {
+        Product product = mapper.findProduct(tenantId, id).orElse(null);
+        if (product != null && "digital".equals(product.productType())) {
+            validateDigitalVariants(mapper.findVariants(tenantId, id));
+        }
+    }
+
+    private static void validateDigitalProduct(Product product, List<ProductVariant> variants) {
+        if ("digital".equals(product.productType()) && product.published()) validateDigitalVariants(variants);
+    }
+
+    private static void validateDigitalVariants(List<ProductVariant> variants) {
+        if (variants == null || variants.isEmpty()) throw badRequest("数字商品上架前至少配置一个规格");
+        for (var variant : variants) {
+            if ("upstream_api".equals(variant.deliveryMode())
+                    && (variant.upstreamCode() == null || variant.upstreamCode().isBlank())) throw badRequest("上游发货规格须绑定商品");
+            if ("direct_recharge".equals(variant.deliveryKind())
+                    && ("local_pool".equals(variant.deliveryMode()) || DigitalProductFields.fields(variant.buyerFieldsJson())
+                    .stream().noneMatch(DigitalProductFields.BuyerField::required))) {
+                throw badRequest("直充规格须设置必填接收账号，并选择上游或手动发货");
+            }
+        }
+    }
+
+    private static String textOr(String value, String fallback) {
+        return value == null ? fallback : value.strip();
+    }
+
+    private static String option(String value, String fallback, Set<String> allowed, String message) {
+        String selected = textOr(value, fallback);
+        if (!allowed.contains(selected)) throw badRequest(message);
+        return selected;
     }
 
     private static ResponseStatusException productNotFound() {

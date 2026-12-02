@@ -1,0 +1,266 @@
+package com.commerceai.order;
+
+import com.commerceai.product.DigitalProductFields;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.json.JsonMapper;
+import static com.commerceai.order.DigitalShopSettings.bad;
+
+@Service
+class DigitalOrders {
+    private final DigitalOrderStore store;
+    private final JdbcTemplate jdbc;
+    private final DigitalShopSettings settings;
+    private final CartService cart;
+    private final JsonMapper json;
+    private final ApplicationEventPublisher events;
+
+    DigitalOrders(DigitalOrderStore store, JdbcTemplate jdbc, DigitalShopSettings settings, CartService cart, JsonMapper json,
+                  ApplicationEventPublisher events) {
+        this.store = store;
+        this.jdbc = jdbc;
+        this.settings = settings;
+        this.cart = cart;
+        this.json = json;
+        this.events = events;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    BuyerView place(String customer, Place input) {
+        String request = uuid(input.requestId(), "订单请求编号");
+        String productId = uuid(input.productId(), "商品编号");
+        String variantId = uuid(input.variantId(), "规格编号");
+        String shopId = DigitalShopSettings.text(input.shopId(), 32, "店铺编号");
+        String phone = DigitalShopSettings.text(input.phone(), 11, "手机号");
+        if (!phone.matches("1[0-9]{10}")) throw bad("请输入 11 位手机号");
+        if (input.quantity() < 1 || input.quantity() > 100) throw bad("请核对购买数量");
+        String channel = DigitalShopSettings.channel(input.paymentChannel());
+        String guestHash = customer == null ? tokenHash(input.guestQueryToken()) : null;
+        if (customer == null && guestHash == null) throw bad("游客查单凭证格式无效");
+        if (customer != null) cart.lockCustomer(customer);
+
+        String shopName = jdbc.query("""
+                SELECT name FROM platform_shop WHERE id = ? AND enabled = TRUE FOR UPDATE
+                """, (row, index) -> row.getString(1), shopId).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        var previous = customer == null
+                ? store.orders("AND o.shop_id = ? AND o.guest_query_token_hash = ? AND o.request_id = ?", shopId, guestHash, request)
+                : store.orders("AND o.customer_id = ? AND o.request_id = ?", customer, request);
+        if (!previous.isEmpty()) {
+            var existing = previous.getFirst();
+            var inputs = inputs(input.buyerInputs(), existing.snapshot().fields());
+            if (!existing.shop().equals(shopId) || !existing.product().equals(productId) || !existing.variant().equals(variantId)
+                    || !existing.phone().equals(phone) || existing.quantity() != input.quantity() || !existing.channel().equals(channel)
+                    || !existing.inputs().equals(inputs)) throw conflict("订单请求内容已变化，请重新提交");
+            return buyerView(existing);
+        }
+
+        if (settings.get(shopId).qr(channel) == null) throw conflict("店铺尚未启用该付款方式");
+        var product = jdbc.query("""
+                SELECT name, stock, usage_guide FROM product
+                WHERE tenant_id = ? AND id = ? AND published = TRUE AND product_type = 'digital' FOR UPDATE
+                """, (row, index) -> new CatalogProduct(row.getString(1), row.getInt(2), row.getString(3)), shopId, productId)
+                .stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        var variant = jdbc.query("""
+                SELECT name, stock, price_cents, delivery_mode, delivery_kind, upstream_code, upstream_race,
+                       upstream_sku_json, buyer_fields_json
+                FROM product_variant WHERE product_id = ? AND id = ? FOR UPDATE
+                """, (row, index) -> new CatalogVariant(row.getString(1), row.getInt(2), row.getInt(3),
+                        row.getString(4), row.getString(5), row.getString(6), row.getString(7), row.getString(8), row.getString(9)),
+                productId, variantId).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        int quantity = input.quantity();
+        if (variant.stock() < quantity || product.stock() < quantity) throw conflict("可售库存不足，请调整数量");
+        if (input.confirmedPrice() != null && input.confirmedPrice() != variant.price())
+            throw conflict("商品价格已变化，请刷新后重新确认");
+        if ("direct_recharge".equals(variant.kind()) && quantity != 1) throw bad("每笔直充订单只能使用一个接收账号");
+        var fields = DigitalProductFields.fields(variant.buyerFields());
+        var buyersInput = inputs(input.buyerInputs(), fields);
+        var snapshot = new DigitalOrderStore.Snapshot(product.usageGuide(), variant.code(), variant.race(),
+                DigitalProductFields.sku(variant.sku()), fields);
+        String number = UUID.randomUUID().toString();
+        jdbc.update("""
+                INSERT INTO mall_order (number, customer_id, shop_id, request_id, status, order_type, total_cents, phone,
+                    buyer_phone, guest_query_token_hash, payment_channel, buyer_inputs_json, delivery_mode, delivery_kind, digital_snapshot)
+                VALUES (?, ?, ?, ?, 'unpaid', 'digital', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, number, customer, shopId, request, (long) variant.price() * quantity, phone, phone, guestHash, channel,
+                json.writeValueAsString(buyersInput), variant.mode(), variant.kind(), json.writeValueAsString(snapshot));
+        jdbc.update("""
+                INSERT INTO mall_order_line (order_number, line_number, product_id, variant_id, shop_name,
+                    item_name, variant_name, price_cents, quantity) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
+                """, number, productId, variantId, shopName, product.name(), variant.name(), variant.price(), quantity);
+        store.reduceStock(shopId, productId, variantId, quantity);
+        return buyerView(store.lock(shopId, number));
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    BuyerView markPaid(String number, String customer, String token) {
+        var order = store.lockByNumber(number);
+        authorize(order, customer, token);
+        if ("cancelled".equals(order.status())) throw conflict("订单已取消，请联系店主核对付款");
+        if ("unpaid".equals(order.status())) {
+            jdbc.update("""
+                    UPDATE mall_order SET status = 'paid_pending_confirm', buyer_marked_paid_at = CURRENT_TIMESTAMP(6)
+                    WHERE number = ?
+                    """, number);
+            String description = order.item() + " / " + order.variantName() + " × " + order.quantity()
+                    + "\n应付金额：" + java.math.BigDecimal.valueOf(order.totalCents(), 2).toPlainString()
+                    + " 元\n买家手机号：" + order.phone();
+            events.publishEvent(new MerchantNotifyService.PaymentMarked(order.shop(), number, description));
+            order = store.lock(order.shop(), number);
+        }
+        return buyerView(order);
+    }
+
+    BuyerView buyer(String number, String customer, String token) {
+        var order = store.orders("AND o.number = ?", number).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        authorize(order, customer, token);
+        return buyerView(order);
+    }
+
+    List<BuyerView> customerOrders(String customer) {
+        return store.orders("AND o.customer_id = ? ORDER BY o.created_at DESC LIMIT 100", customer)
+                .stream().map(this::buyerSummary).toList();
+    }
+
+    List<MerchantView> merchantOrders(String shop) {
+        return store.orders("AND o.shop_id = ? ORDER BY (o.status = 'paid_pending_confirm') DESC, o.created_at DESC LIMIT 200", shop)
+                .stream().map(order -> merchantView(order, false)).toList();
+    }
+
+    MerchantView merchantOrder(String shop, String number) {
+        return merchantView(store.orders("AND o.shop_id = ? AND o.number = ?", shop, number).stream()
+                .findFirst().orElseThrow(DigitalOrders::notFound), true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    MerchantView cancel(String shop, String number) {
+        var order = store.lock(shop, number);
+        if ("cancelled".equals(order.status())) return merchantView(order, true);
+        if (!"unpaid".equals(order.status()) && !"paid_pending_confirm".equals(order.status()))
+            throw conflict("当前订单已确认收款，请先核实履约及退款情况");
+        store.cancel(order);
+        return merchantView(store.lock(shop, number), true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    void expire(String shop, String number) {
+        var order = store.lock(shop, number);
+        if ("unpaid".equals(order.status())) store.cancel(order);
+    }
+
+    private BuyerView buyerView(DigitalOrderStore.Row order) {
+        var payment = settings.get(order.shop());
+        return view(order, "unpaid".equals(order.status()) ? payment.qr(order.channel()) : null,
+                payment.paymentNotice(), payment.contactWechat(), true);
+    }
+
+    private BuyerView buyerSummary(DigitalOrderStore.Row order) {
+        return view(order, null, null, null, false);
+    }
+
+    private static BuyerView view(DigitalOrderStore.Row order, String qr, String notice, String contact, boolean detail) {
+        boolean delivered = detail && "delivered".equals(order.status());
+        var recipient = delivered && "direct_recharge".equals(order.kind()) ? order.snapshot().fields().stream()
+                .filter(DigitalProductFields.BuyerField::required).map(field -> order.inputs().get(field.name()))
+                .filter(Objects::nonNull).findFirst().map(DigitalOrders::mask).orElse(null) : null;
+        return new BuyerView(order.number(), order.shop(), order.shopName(), order.product(), order.item(), order.variantName(),
+                order.quantity(), order.totalCents(), order.status(), order.channel(), order.kind(), qr, notice, contact,
+                delivered && "card_secret".equals(order.kind()) ? order.secret() : null, delivered ? order.note() : null,
+                detail ? order.snapshot().usageGuide() : null, recipient, order.createdAt(), order.markedAt(),
+                order.confirmedAt(), order.deliveredAt());
+    }
+
+    static MerchantView merchantView(DigitalOrderStore.Row order, boolean detail) {
+        return new MerchantView(order.number(), order.shop(), order.product(), order.item(), order.variantName(), order.quantity(),
+                order.totalCents(), order.status(), order.channel(), order.phone(), order.mode(), order.kind(),
+                detail ? order.inputs() : Map.of(), detail ? order.secret() : null, detail ? order.note() : null,
+                order.createdAt(), order.markedAt(), order.confirmedAt(), order.deliveredAt(), order.verifiedBy(),
+                detail ? order.verificationNote() : null, order.requestNo(), order.tradeNo(), order.cost(), order.upstreamStatus(),
+                order.upstreamError(), order.resolvedBy(), detail ? order.resolutionNote() : null);
+    }
+
+    private static void authorize(DigitalOrderStore.Row order, String customer, String token) {
+        if (customer != null && customer.equals(order.customer())) return;
+        String hash = tokenHash(token);
+        if (customer == null && order.customer() == null && hash != null && order.tokenHash() != null
+                && MessageDigest.isEqual(hash.getBytes(StandardCharsets.US_ASCII), order.tokenHash().getBytes(StandardCharsets.US_ASCII))) return;
+        throw notFound();
+    }
+
+    private static String tokenHash(String token) {
+        if (token == null || !token.matches("[A-Za-z0-9_-]{43}")) return null;
+        byte[] raw = Base64.getUrlDecoder().decode(token);
+        if (!Base64.getUrlEncoder().withoutPadding().encodeToString(raw).equals(token)) return null;
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static Map<String, String> inputs(Map<String, String> supplied, List<DigitalProductFields.BuyerField> fields) {
+        Map<String, String> values = supplied == null ? Map.of() : supplied;
+        var accepted = new LinkedHashMap<String, String>();
+        if (values.keySet().stream().anyMatch(key -> fields.stream().noneMatch(field -> field.name().equals(key))))
+            throw bad("下单信息已变化，请重新加载商品");
+        for (var field : fields) {
+            String value = DigitalShopSettings.text(values.get(field.name()), 512, field.label());
+            if (field.required() && value.isBlank()) throw bad("请填写" + field.label());
+            if (field.name().toLowerCase(java.util.Locale.ROOT).contains("email")
+                    && !value.isBlank() && !value.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+")) throw bad("请核对" + field.label());
+            if (!value.isBlank()) accepted.put(field.name(), value);
+        }
+        return accepted;
+    }
+
+    static String uuid(String value, String label) {
+        if (value == null || !value.matches("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"))
+            throw bad(label + "无效");
+        return UUID.fromString(value).toString();
+    }
+
+    private static String mask(String value) {
+        String prefix = value.substring(0, value.offsetByCodePoints(0, 1));
+        int at = value.indexOf('@');
+        return prefix + "***" + (at > 0 ? value.substring(at) : "");
+    }
+
+    static ResponseStatusException notFound() { return new ResponseStatusException(HttpStatus.NOT_FOUND, "找不到订单或订单不可访问"); }
+    static ResponseStatusException conflict(String message) { return new ResponseStatusException(HttpStatus.CONFLICT, message); }
+
+    record Place(String shopId, String productId, String variantId, int quantity, String phone, String paymentChannel,
+                 Map<String, String> buyerInputs, String requestId, String guestQueryToken, Integer confirmedPrice) {
+        @Override public String toString() { return "DigitalPlace[requestId=" + requestId + "]"; }
+    }
+
+    record BuyerView(String number, String shopId, String shopName, String productId, String itemName, String variantName,
+                     int quantity, long totalCents, String status, String paymentChannel, String deliveryKind, String qrUrl,
+                     String paymentNotice, String contactWechat, String deliverySecret, String deliveryNote, String usageGuide,
+                     String maskedRecipient, Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt) {}
+
+    record MerchantView(String number, String shopId, String productId, String itemName, String variantName,
+                        int quantity, long totalCents, String status, String paymentChannel, String buyerPhone, String deliveryMode,
+                        String deliveryKind, Map<String, String> buyerInputs, String deliverySecret, String deliveryNote,
+                        Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt,
+                        String verifiedBy, String verificationNote, String upstreamRequestNo, String upstreamTradeNo,
+                        Long upstreamCostCents, String upstreamStatus, String upstreamError, String resolvedBy, String resolutionNote) {}
+
+    private record CatalogProduct(String name, int stock, String usageGuide) {}
+    private record CatalogVariant(String name, int stock, int price, String mode, String kind, String code, String race,
+                                  String sku, String buyerFields) {}
+}

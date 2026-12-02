@@ -15,7 +15,7 @@ export type FieldErrors = Partial<Record<FieldName, string>>
 type VersionedProduct = ApiProduct & {
   version?: string; coverUrl?: string; variants?: ProductVariant[]; maxPriceCents?: number
   variantCount?: number; outOfStockVariantCount?: number
-}
+} & Pick<Product, 'productType' | 'categoryName' | 'warrantyTag' | 'usageGuide' | 'deliveryMode'>
 type BatchCandidate = Omit<PublicationItem, 'revision'> & { version: string }
 
 /** 携带 HTTP 状态码与服务端字段级校验错误的请求异常 */
@@ -54,6 +54,8 @@ function normalize(product: VersionedProduct): Product {
     updatedAt: product.updatedAt ?? '', revision: product.version ?? product.updatedAt ?? '',
     variants: product.variants, maxPriceCents: product.maxPriceCents,
     variantCount: product.variantCount, outOfStockVariantCount: product.outOfStockVariantCount,
+    productType: product.productType, categoryName: product.categoryName, warrantyTag: product.warrantyTag,
+    usageGuide: product.usageGuide, deliveryMode: product.deliveryMode,
   }
 }
 

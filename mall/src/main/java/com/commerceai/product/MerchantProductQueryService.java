@@ -72,16 +72,16 @@ public class MerchantProductQueryService {
     /** 查询商家商品编辑详情及完整款式列表，并对历史异常封面做容错降级。 */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Detail detail(String tenantId, String id) {
-        var product = mapper.findProduct(tenantId, id).orElseThrow(MerchantProductQueryService::notFound);
+        var product = productMapper.findProduct(tenantId, id).orElseThrow(MerchantProductQueryService::notFound);
         List<ProductVariant> variants = productMapper.findVariants(tenantId, id).stream()
-                .map(variant -> new ProductVariant(variant.id(), variant.name(), variant.priceCents(), variant.stock(),
-                        MerchantProductThumbnail.normalizedCover(variant.imageUrl())))
+                .map(variant -> variant.withImage(MerchantProductThumbnail.normalizedCover(variant.imageUrl())))
                 .toList();
         int maxPriceCents = variants.stream().mapToInt(ProductVariant::priceCents).max().orElse(product.priceCents());
         int outOfStockVariantCount = (int) variants.stream().filter(variant -> variant.stock() == 0).count();
         return new Detail(product.id(), product.productNo(), product.name(), product.priceCents(), product.stock(), product.published(),
                 MerchantProductThumbnail.normalizedCover(product.imageUrl()), product.description(), product.updatedAt(),
-                product.updatedAt().toString(), maxPriceCents, variants.size(), outOfStockVariantCount, variants);
+                product.updatedAt().toString(), maxPriceCents, variants.size(), outOfStockVariantCount, variants,
+                product.productType(), product.categoryName(), product.warrantyTag(), product.usageGuide(), product.deliveryMode());
     }
 
     /** 读取商品封面并实时渲染为 PNG 缩略图字节数组。 */
@@ -173,7 +173,8 @@ public class MerchantProductQueryService {
 
     public record Detail(String id, long productNo, String name, int priceCents, int stock, boolean published, String imageUrl,
                          String description, Instant updatedAt, String version, int maxPriceCents, int variantCount,
-                         int outOfStockVariantCount, List<ProductVariant> variants) {}
+                         int outOfStockVariantCount, List<ProductVariant> variants, String productType, String categoryName,
+                         String warrantyTag, String usageGuide, String deliveryMode) {}
 
     public record OutOfStockItem(String id, String name, int stock, boolean published, String version) {}
 }

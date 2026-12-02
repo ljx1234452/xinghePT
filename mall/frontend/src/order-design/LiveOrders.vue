@@ -189,7 +189,7 @@ function open(order: OrderView) {
 }
 
 function placed(order: OrderView) {
-  message.value = '测试订单已提交。'
+  message.value = '订单已提交。'
   open(order)
 }
 
@@ -261,8 +261,10 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
       <OrderDetails :key="active.number" :order="active" role="customer" :apply="apply" :contact-href="shopAssistantHref(active.shopId, 'order', active.number)" @back="backToList" />
       <CustomerAfterSales v-if="active.status === 'shipped' || active.status === 'completed'" :key="'after-sales-' + active.number" :order="active" :session="customer" :focused-ticket="focusedTicket" />
     </template>
-    <OrderDirectory v-else role="customer" :orders="orders" @open="open"
-      @browse="backToShop" />
+    <template v-else>
+      <a class="text" href="/digital.html#mine">查看我的数字订单</a>
+      <OrderDirectory role="customer" :orders="orders" @open="open" @browse="backToShop" />
+    </template>
   </main>
 </template>
 

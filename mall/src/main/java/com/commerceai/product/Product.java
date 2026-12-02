@@ -14,14 +14,33 @@ import java.util.List;
 public record Product(String id, String name, int priceCents, int stock, boolean published,
                       String imageUrl, String description, Instant updatedAt,
                       @JsonInclude(JsonInclude.Include.NON_NULL) List<ProductVariant> variants,
-                      @JsonInclude(JsonInclude.Include.NON_NULL) Long productNo) {
+                      @JsonInclude(JsonInclude.Include.NON_NULL) Long productNo,
+                      String productType, String categoryName, String warrantyTag, String usageGuide, String deliveryMode) {
     @AutomapConstructor
+    public Product(String id, String name, int priceCents, int stock, boolean published,
+                   String imageUrl, String description, Instant updatedAt, Long productNo, String productType,
+                   String categoryName, String warrantyTag, String usageGuide, String deliveryMode) {
+        this(id, name, priceCents, stock, published, imageUrl, description, updatedAt, null, productNo, productType,
+                categoryName, warrantyTag, usageGuide, deliveryMode);
+    }
+
+    public Product(String id, String name, int priceCents, int stock, boolean published,
+                   String imageUrl, String description, Instant updatedAt, List<ProductVariant> variants, Long productNo) {
+        this(id, name, priceCents, stock, published, imageUrl, description, updatedAt, variants, productNo,
+                "physical", "AI 会员", "", null, "upstream_api");
+    }
+
     public Product(String id, String name, int priceCents, int stock, boolean published,
                    String imageUrl, String description, Instant updatedAt, Long productNo) {
         this(id, name, priceCents, stock, published, imageUrl, description, updatedAt, null, productNo);
     }
 
     Product withProductNo(long number) {
-        return new Product(id, name, priceCents, stock, published, imageUrl, description, updatedAt, variants, number);
+        return withDetails(priceCents, stock, published, updatedAt, variants, number);
+    }
+
+    Product withDetails(int price, int quantity, boolean listed, Instant version, List<ProductVariant> options, Long number) {
+        return new Product(id, name, price, quantity, listed, imageUrl, description, version, options, number,
+                productType, categoryName, warrantyTag, usageGuide, deliveryMode);
     }
 }

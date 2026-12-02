@@ -10,12 +10,17 @@ import { computed, nextTick, reactive, shallowRef, useTemplateRef, watch } from 
 import ProductImage from '../ProductImage.vue'
 import { formatPrice } from '../format-price'
 import type { Product, ProductInput, ProductVariant } from './model'
+import type { MerchantSession } from '../product-api'
+import { modeNames, type DeliveryKind, type DeliveryMode } from '../digital/api'
+import UpstreamBinding from '../digital/UpstreamBinding.vue'
 
 type Field = 'name' | 'price' | 'stock' | 'imageUrl' | 'description'
 type FieldErrors = Record<string, string | undefined>
 type SaveAction = 'save' | 'publish'
 type VariantField = 'name' | 'price' | 'stock' | 'imageUrl'
-type VariantDraft = { key: number; id?: string } & Record<VariantField, string>
+type VariantDraft = { key: number; id?: string; warrantyTag: string; badgeText: string; deliveryMode: DeliveryMode | '';
+  deliveryKind: DeliveryKind; upstreamCode: string; upstreamRace: string; upstreamSkuJson: string; buyerFieldsJson: string }
+  & Record<VariantField, string>
 type VariantErrors = Partial<Record<VariantField, string>>
 
 const props = defineProps<{
@@ -24,6 +29,7 @@ const props = defineProps<{
   error?: string
   conflict?: boolean
   fieldErrors?: FieldErrors
+  session?: MerchantSession
 }>()
 
 const emit = defineEmits<{
@@ -47,6 +53,11 @@ const draft = reactive({
   stock: '',
   imageUrl: '',
   description: '',
+  productType: 'physical' as 'physical' | 'digital',
+  categoryName: '',
+  warrantyTag: '',
+  usageGuide: '',
+  deliveryMode: 'upstream_api' as DeliveryMode,
 })
 const saved = shallowRef({ ...draft })
 const variantMode = shallowRef(false)
@@ -66,12 +77,11 @@ let imageReadVersion = 0
 
 // 深度比对基础字段、款式模式与子款式顺序/内容，精准驱动离开页面前的未保存拦截
 const dirty = computed(() => Object.keys(draft).some(
-  key => draft[key as Field] !== saved.value[key as Field],
+  key => draft[key as keyof typeof draft] !== saved.value[key as keyof typeof draft],
 ) || variantMode.value !== (savedVariants.value.length > 0) || (variantMode.value && (
   variants.length !== savedVariants.value.length || variants.some((variant, index) => {
     const original = savedVariants.value[index]
-    return variant.id !== original.id || variant.name !== original.name || variant.price !== original.price
-      || variant.stock !== original.stock || variant.imageUrl !== original.imageUrl
+    return JSON.stringify(variant) !== JSON.stringify(original)
   })
 )))
 const pending = computed(() => props.busy || readingImage.value !== null)
@@ -122,11 +132,20 @@ watch(() => [props.product?.id, props.product?.revision], () => {
     stock: product ? String(product.stock) : '',
     imageUrl: product?.imageUrl ?? '',
     description: product?.description ?? '',
+    productType: product?.productType ?? 'physical',
+    categoryName: product?.categoryName ?? 'AI 会员',
+    warrantyTag: product?.warrantyTag ?? '',
+    usageGuide: product?.usageGuide ?? '',
+    deliveryMode: product?.deliveryMode ?? 'upstream_api',
   })
   saved.value = { ...draft }
   const restored = (product?.variants ?? []).map(variant => makeVariant({
     id: variant.id, name: variant.name, price: currency(variant.priceCents),
     stock: String(variant.stock), imageUrl: variant.imageUrl ?? '',
+    warrantyTag: variant.warrantyTag ?? '', badgeText: variant.badgeText ?? '',
+    deliveryMode: variant.deliveryMode ?? '', deliveryKind: variant.deliveryKind ?? 'card_secret',
+    upstreamCode: variant.upstreamCode ?? '', upstreamRace: variant.upstreamRace ?? '',
+    upstreamSkuJson: variant.upstreamSkuJson ?? '', buyerFieldsJson: variant.buyerFieldsJson ?? '',
   }))
   variants.splice(0, variants.length, ...restored)
   savedVariants.value = restored.map(variant => ({ ...variant }))
@@ -148,7 +167,20 @@ watch(() => props.fieldErrors, () => {
 })
 
 function makeVariant(values: Partial<Omit<VariantDraft, 'key'>> = {}): VariantDraft {
-  return { key: nextVariantKey++, name: '', price: '', stock: '', imageUrl: '', ...values }
+  return { key: nextVariantKey++, name: '', price: '', stock: '', imageUrl: '', warrantyTag: '', badgeText: '',
+    deliveryMode: '', deliveryKind: 'card_secret', upstreamCode: '', upstreamRace: '', upstreamSkuJson: '', buyerFieldsJson: '', ...values }
+}
+
+function changeProductType() {
+  if (draft.productType === 'digital') setVariantMode(true)
+}
+
+function bindVariant(variant: VariantDraft, value: { code: string; race: string; sku: string; fields?: string }) {
+  variant.upstreamCode = value.code
+  variant.upstreamRace = value.race
+  variant.upstreamSkuJson = value.sku
+  if (value.fields) variant.buyerFieldsJson = value.fields
+  variant.deliveryMode = 'upstream_api'
 }
 
 function boundPrice(values: (number | null)[], bound: (...values: number[]) => number) {
@@ -324,7 +356,12 @@ function validateVariants(): { items: ProductVariant[]; firstInvalid?: string } 
     const invalid = fields.find(field => errors[field])
     if (invalid) firstInvalid ??= `#p0-variant-${variant.key}-${invalid}`
     if (priceCents !== null && quantity !== null) {
-      items.push({ id: variant.id, name, priceCents, stock: quantity, imageUrl: variant.imageUrl })
+      const digital = draft.productType === 'digital' ? {
+        warrantyTag: variant.warrantyTag, badgeText: variant.badgeText, deliveryMode: variant.deliveryMode || draft.deliveryMode,
+        deliveryKind: variant.deliveryKind, upstreamCode: variant.upstreamCode, upstreamRace: variant.upstreamRace,
+        upstreamSkuJson: variant.upstreamSkuJson, buyerFieldsJson: variant.buyerFieldsJson,
+      } : {}
+      items.push({ id: variant.id, name, priceCents, stock: quantity, imageUrl: variant.imageUrl, ...digital })
     }
   })
   if (!firstInvalid && stock.value === null) {
@@ -368,6 +405,8 @@ function submit(event: SubmitEvent) {
     description: draft.description.trim(),
     published: action.value === 'publish' || Boolean(props.product?.published),
     variants: variantValidation.items,
+    productType: draft.productType, categoryName: draft.categoryName, warrantyTag: draft.warrantyTag,
+    usageGuide: draft.usageGuide, deliveryMode: draft.deliveryMode,
   })
 }
 </script>
@@ -416,6 +455,22 @@ function submit(event: SubmitEvent) {
         <section class="editor-card" aria-labelledby="p0-basic-heading">
           <h2 id="p0-basic-heading">基础信息</h2>
           <div class="editor-card-content">
+            <label class="digital-editor-field">商品类型
+              <select v-model="draft.productType" class="field-control" :disabled="pending" @change="changeProductType">
+                <option value="physical">实物商品</option><option value="digital">数字商品</option>
+              </select>
+            </label>
+            <fieldset v-if="draft.productType === 'digital'" class="digital-editor-fields" :disabled="pending">
+              <legend>数字商品展示与交付</legend>
+              <label>商品分组 <input v-model="draft.categoryName" class="field-control" maxlength="40" /></label>
+              <label>质保标签 <input v-model="draft.warrantyTag" class="field-control" maxlength="40" /></label>
+              <label>默认发货方式
+                <select v-model="draft.deliveryMode" class="field-control">
+                  <option v-for="(title, mode) in modeNames" :key="mode" :value="mode">{{ title }}</option>
+                </select>
+              </label>
+              <label class="digital-editor-wide">使用说明 <textarea v-model="draft.usageGuide" class="field-control" rows="4" maxlength="20000" /></label>
+            </fieldset>
             <div class="editor-field">
               <div class="field-label">
                 <label for="p0-product-name">商品名称 <span class="required" aria-hidden="true">*</span></label>
@@ -475,7 +530,7 @@ function submit(event: SubmitEvent) {
 
         <section class="editor-card" aria-labelledby="p0-price-heading">
           <h2 id="p0-price-heading">定价与库存</h2>
-          <fieldset class="sale-mode" :disabled="pending">
+          <fieldset class="sale-mode" :disabled="pending || draft.productType === 'digital'">
             <legend>商品款式</legend>
             <div class="sale-mode-options">
               <label class="sale-mode-option">
@@ -586,6 +641,34 @@ function submit(event: SubmitEvent) {
                       </p>
                     </div>
                   </div>
+                  <fieldset v-if="draft.productType === 'digital'" class="digital-editor-fields digital-editor-wide">
+                    <legend>规格交付</legend>
+                    <label>质保 <input v-model="variant.warrantyTag" class="field-control" maxlength="40" /></label>
+                    <label>亮点标签 <input v-model="variant.badgeText" class="field-control" maxlength="24" /></label>
+                    <label>交付类型
+                      <select v-model="variant.deliveryKind" class="field-control">
+                        <option value="card_secret">卡密</option><option value="direct_recharge">直充</option>
+                      </select>
+                    </label>
+                    <label>发货方式
+                      <select v-model="variant.deliveryMode" class="field-control">
+                        <option value="">跟随商品默认</option>
+                        <option v-for="(title, mode) in modeNames" :key="mode" :value="mode">{{ title }}</option>
+                      </select>
+                    </label>
+                    <template v-if="(variant.deliveryMode || draft.deliveryMode) === 'upstream_api'">
+                      <UpstreamBinding v-if="session" :session="session" @bind="bindVariant(variant, $event)" />
+                      <label>上游商品对接码 <input v-model="variant.upstreamCode" class="field-control" maxlength="64" /></label>
+                      <label>上游类别 <input v-model="variant.upstreamRace" class="field-control" maxlength="80" /></label>
+                      <label class="digital-editor-wide">上游规格 JSON
+                        <textarea v-model="variant.upstreamSkuJson" class="field-control" rows="2" placeholder='{"时长":"月付"}' maxlength="4000" />
+                      </label>
+                    </template>
+                    <label class="digital-editor-wide">买家字段 JSON
+                      <textarea v-model="variant.buyerFieldsJson" class="field-control" rows="3"
+                        placeholder='[{"name":"email","label":"接收邮箱","required":true}]' maxlength="8000" />
+                    </label>
+                  </fieldset>
                   <button v-if="variants.length > 1" type="button" class="button ghost variant-remove" :disabled="pending"
                     :aria-label="`移除款式 ${index + 1}`" @click="removeVariant(variant)">移除款式</button>
                 </div>

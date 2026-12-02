@@ -1,0 +1,341 @@
+package com.commerceai.order;
+
+import com.commerceai.product.CreateProductRequest;
+import com.commerceai.product.Product;
+import com.commerceai.product.ProductService;
+import com.commerceai.upstream.AiviphaoClient;
+import com.jayway.jsonpath.JsonPath;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.event.ApplicationEvents;
+import org.springframework.test.context.event.RecordApplicationEvents;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+import org.springframework.transaction.annotation.Transactional;
+
+import static com.commerceai.security.SecurityFixtures.merchant;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@EnabledIfEnvironmentVariable(named = "XINGHE_TEST_DB_PASSWORD", matches = ".+")
+@ActiveProfiles("demo")
+@SpringBootTest(properties = {
+        "spring.datasource.url=jdbc:mysql://127.0.0.1:${XINGHE_TEST_DB_PORT:3307}/xinghe_mall_test"
+                + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true",
+        "spring.datasource.username=xinghe_test",
+        "spring.datasource.password=${XINGHE_TEST_DB_PASSWORD}"
+})
+@AutoConfigureMockMvc
+@RecordApplicationEvents
+@Transactional
+class DigitalOrderMySqlTest {
+    private static final String TOKEN_HEADER = "X-Guest-Query-Token";
+    private static final String TOKEN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    private static final String PUBLIC = "/api/public/orders";
+    private static final AtomicInteger NEXT_IP = new AtomicInteger();
+    private final String guestAddress = "192.0.2." + (1 + NEXT_IP.getAndIncrement());
+
+    @Autowired private MockMvc mvc;
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private ProductService products;
+    @Autowired private UpstreamScheduler scheduler;
+    @Autowired private CustomerAccounts accounts;
+    @Autowired private ApplicationEvents events;
+    @MockitoBean private AiviphaoClient upstream;
+
+    @BeforeEach
+    void enablePayments() throws Exception {
+        mvc.perform(put("/api/merchant/payment-settings").with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                                {"wechatQrUrl":"/images/test-qr.png","paymentNotice":"test notice","contactWechat":"test-shop"}
+                                """))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void guestOrderIsIdempotentAndDeliveryRequiresTheOrderToken() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        mvc.perform(get("/api/shops/a/products/{id}", product.id()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.productType").value("digital"))
+                .andExpect(jsonPath("$.variants[0].badgeText").value("特价"))
+                .andExpect(jsonPath("$.variants[0].upstreamCode").doesNotExist())
+                .andExpect(jsonPath("$.variants[0].upstreamRace").doesNotExist())
+                .andExpect(jsonPath("$.variants[0].upstreamSkuJson").doesNotExist());
+        mvc.perform(get("/api/merchant/products/{id}", product.id()).with(merchant("a")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.variants[0].upstreamCode").value("UP-CODE"));
+
+        String body = order(product, "{}");
+        String number = number(place(body).andExpect(jsonPath("$.status").value("unpaid"))
+                .andExpect(jsonPath("$.qrUrl").value("/images/test-qr.png")));
+        place(body).andExpect(jsonPath("$.number").value(number));
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT guest_query_token_hash FROM mall_order WHERE number = ?", String.class, number))
+                .hasSize(64).isNotEqualTo(TOKEN);
+        mvc.perform(get(PUBLIC + "/{number}", number)).andExpect(status().isNotFound());
+        mvc.perform(post(PUBLIC + "/{number}/mark-paid", number).header(TOKEN_HEADER, "incorrect"))
+                .andExpect(status().isNotFound());
+        marked(number);
+        marked(number);
+        mvc.perform(get("/api/merchant/digital-orders/{number}", number).with(merchant("b"))).andExpect(status().isNotFound());
+
+        when(upstream.availableFor("a")).thenReturn(true);
+        when(upstream.account()).thenReturn("account-a");
+        when(upstream.timeoutSeconds()).thenReturn(1L);
+        when(upstream.trade(any())).thenReturn(new AiviphaoClient.Trade("000123456789012345678", 1290L, "test-card", null));
+        when(upstream.queryByRequest(any())).thenReturn(new AiviphaoClient.Lookup(true,
+                "000123456789012345678", 1, 1, "test-card", "test note", null));
+
+        merchantAction(number, "confirm-and-deliver", """
+                {"mode":"upstream_api"}
+                """).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"))
+                .andExpect(jsonPath("$.upstreamRequestNo").value(org.hamcrest.Matchers.matchesPattern("[0-9]{18}")));
+        merchantAction(number, "confirm-and-deliver", "{}").andExpect(status().isConflict());
+        verify(upstream, times(1)).trade(any());
+        mvc.perform(get(PUBLIC + "/{number}", number).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.deliverySecret").value("test-card"))
+                .andExpect(jsonPath("$.upstreamTradeNo").doesNotExist());
+    }
+
+    @Test
+    void recoveryQueriesStaleOriginalRequestAndBlocksFallbackUntilKnown() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String number = number(place(order(product, "{}")));
+        marked(number);
+        String original = "001234567890123456";
+        jdbc.update("""
+                UPDATE mall_order SET status = 'fulfilling', confirmed_paid_at = CURRENT_TIMESTAMP(6),
+                    upstream_request_no = ?, upstream_app_id = 'account-a',
+                    upstream_attempt_started_at = TIMESTAMPADD(SECOND, -60, CURRENT_TIMESTAMP(6)),
+                    upstream_next_check_at = TIMESTAMPADD(SECOND, -30, CURRENT_TIMESTAMP(6))
+                WHERE number = ?
+                """, original, number);
+        when(upstream.availableFor("a")).thenReturn(true);
+        when(upstream.account()).thenReturn("account-a");
+        when(upstream.queryByRequest(original)).thenReturn(new AiviphaoClient.Lookup(false, null, -1, -1, null, null, null));
+        scheduler.reconcile();
+        assertThat(jdbc.queryForObject("SELECT status FROM mall_order WHERE number = ?", String.class, number))
+                .isEqualTo("reconcile_required");
+        merchantAction(number, "confirm-and-deliver", """
+                {"mode":"manual","manualSecret":"unsafe-while-unknown"}
+                """).andExpect(status().isConflict());
+
+        merchantAction(number, "resolve-upstream", """
+                {"outcome":"not_charged","note":"Compared to the upstream account statement"}
+                """).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("fulfill_failed"));
+        merchantAction(number, "confirm-and-deliver", """
+                {"mode":"manual","manualSecret":"fallback-card"}
+                """).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"))
+                .andExpect(jsonPath("$.upstreamRequestNo").value(original));
+        verify(upstream, times(0)).trade(any());
+    }
+
+    @Test
+    void directRechargeCompletesAfterMerchantVerificationAndMasksTheRecipient() throws Exception {
+        var product = product("manual", "direct_recharge",
+                """
+                [{"name":"email","label":"接收邮箱","required":true}]
+                """);
+        place(order(product, "{}")).andExpect(status().isBadRequest());
+        String number = number(place(order(product, "{\"email\":\"buyer@example.test\"}")));
+        marked(number);
+        merchantAction(number, "confirm-and-deliver", """
+                {"mode":"manual"}
+                """).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivering"));
+        merchantAction(number, "complete-recharge", """
+                {"verificationNote":"Recharge confirmed","deliveryNote":"已核验"}
+                """).andExpect(status().isOk()).andExpect(jsonPath("$.verifiedBy").value("merchant-a"));
+        mvc.perform(get(PUBLIC + "/{number}", number).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"))
+                .andExpect(jsonPath("$.deliverySecret").doesNotExist())
+                .andExpect(jsonPath("$.maskedRecipient").value("b***@example.test"))
+                .andExpect(jsonPath("$.verificationNote").doesNotExist());
+    }
+
+    @Test
+    void cardPoolRejectsDuplicatesAndConsumesACardOnlyOnce() throws Exception {
+        var product = product("local_pool", "card_secret", null);
+        String imports = """
+                {"productId":"%s","cards":"fixture-card"}
+                """.formatted(product.id());
+        importCards(imports).andExpect(status().isOk()).andExpect(jsonPath("$.imported").value(1));
+        importCards(imports).andExpect(status().isConflict());
+        String number = number(place(order(product, "{}")));
+        marked(number);
+        merchantAction(number, "confirm-and-deliver", "{}").andExpect(status().isOk())
+                .andExpect(jsonPath("$.deliverySecret").value("fixture-card"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM local_card_key WHERE order_number = ? AND status = 'sold'",
+                Long.class, number)).isEqualTo(1);
+    }
+
+    @Test
+    void registeredBuyerCanReadTheirDigitalOrderWithoutGuestCredential() throws Exception {
+        String buyer = "buyer-" + UUID.randomUUID().toString().substring(0, 12);
+        String other = "buyer-" + UUID.randomUUID().toString().substring(0, 12);
+        accounts.register(buyer, "测试买家", "local-fixture-password");
+        accounts.register(other, "测试顾客", "local-fixture-password");
+        var buyerSession = user(accounts.loadUserByUsername(buyer));
+        var otherSession = user(accounts.loadUserByUsername(other));
+        var product = product("manual", "card_secret", null);
+        String number = number(mvc.perform(post("/api/customer/digital-orders").with(buyerSession).with(csrf().asHeader())
+                .contentType(MediaType.APPLICATION_JSON).content(order(product, "{}"))));
+        mvc.perform(get("/api/customer/digital-orders").with(buyerSession))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].number").value(number));
+        mvc.perform(get("/api/customer/digital-orders/{number}", number).with(otherSession)).andExpect(status().isNotFound());
+        mvc.perform(get(PUBLIC + "/{number}", number).header(TOKEN_HEADER, TOKEN)).andExpect(status().isNotFound());
+        mvc.perform(post("/api/customer/orders/{number}/mark-paid", number).with(buyerSession).with(csrf().asHeader()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("paid_pending_confirm"));
+    }
+
+    @Test
+    void unauthorizedGuestAccessIsIndistinguishableAndBuyerPayloadExcludesInternalFields() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String number = number(place(order(product, "{}")));
+        for (String target : List.of(number, UUID.randomUUID().toString())) {
+            for (String token : List.of("", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA")) {
+                var getRequest = get(PUBLIC + "/{number}", target);
+                var markRequest = post(PUBLIC + "/{number}/mark-paid", target);
+                if (!token.isEmpty()) {
+                    getRequest.header(TOKEN_HEADER, token);
+                    markRequest.header(TOKEN_HEADER, token);
+                }
+                mvc.perform(getRequest).andExpect(status().isNotFound())
+                        .andExpect(jsonPath("$.detail").value("找不到订单或订单不可访问"));
+                mvc.perform(markRequest).andExpect(status().isNotFound())
+                        .andExpect(jsonPath("$.detail").value("找不到订单或订单不可访问"));
+            }
+        }
+        assertThat(jdbc.queryForObject("SELECT guest_query_token_hash FROM mall_order WHERE number = ?", String.class, number))
+                .isEqualTo(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(new byte[32])));
+        mvc.perform(get(PUBLIC + "/{number}", number).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.deliverySecret").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.upstreamTradeNo").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.upstreamCostCents").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.verificationNote").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.guestQueryToken").doesNotHaveJsonPath());
+        marked(number);
+        marked(number);
+        assertThat(events.stream(MerchantNotifyService.PaymentMarked.class)).singleElement()
+                .satisfies(event -> assertThat(event.number()).isEqualTo(number));
+    }
+
+    @Test
+    void rejectsWebhookAddressesAndUntrustedCheckoutFields() throws Exception {
+        for (String address : List.of("http://127.0.0.1:8818", "http://169.254.169.254",
+                "https://example.test/hook", "https://open.feishu.cn.example.test/hook")) {
+            mvc.perform(put("/api/merchant/payment-settings").with(merchant("a")).with(csrf().asHeader())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"notifyWebhookUrl\":\"" + address + "\"}"))
+                    .andExpect(status().isBadRequest());
+        }
+        var product = product("manual", "card_secret", null);
+        String request = order(product, "{}");
+        place(request.replace("\"confirmedPrice\":2990", "\"confirmedPrice\":1")).andExpect(status().isConflict());
+        place(request.replace("\"confirmedPrice\":2990", "\"confirmedPrice\":2990,\"paid\":true"))
+                .andExpect(status().isBadRequest());
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
+    }
+
+    @Test
+    void otherShopCannotFulfillAnOrderOrDeleteItsCard() throws Exception {
+        var product = product("local_pool", "card_secret", null);
+        String number = number(place(order(product, "{}")));
+        marked(number);
+        importCards("{\"productId\":\"" + product.id() + "\",\"cards\":\"test-isolation-card\"}").andExpect(status().isOk());
+        String card = jdbc.queryForObject("SELECT id FROM local_card_key WHERE product_id = ?", String.class, product.id());
+        mvc.perform(post("/api/merchant/orders/{number}/confirm-and-deliver", number)
+                        .with(merchant("b")).with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isNotFound());
+        mvc.perform(delete("/api/merchant/card-keys/{id}", card).with(merchant("b")).with(csrf().asHeader()))
+                .andExpect(status().isNotFound());
+        assertThat(jdbc.queryForObject("SELECT status FROM local_card_key WHERE id = ?", String.class, card)).isEqualTo("available");
+    }
+
+    @Test
+    void cancellationAndScheduledExpiryRestoreStockExactlyOnce() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String cancelled = number(place(order(product, "{}")));
+        String expired = number(place(order(product, "{}")));
+        marked(cancelled);
+        mvc.perform(post("/api/merchant/digital-orders/{number}/cancel", cancelled).with(merchant("a")).with(csrf().asHeader()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("cancelled"));
+        jdbc.update("UPDATE mall_order SET created_at = TIMESTAMPADD(MINUTE, -31, CURRENT_TIMESTAMP(6)) WHERE number = ?", expired);
+        scheduler.expireUnpaid();
+        scheduler.expireUnpaid();
+        mvc.perform(get(PUBLIC + "/{number}", expired).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("cancelled"));
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, product.variants().getFirst().id())).isEqualTo(4);
+    }
+
+    private Product product(String mode, String kind, String fields) {
+        var sku = new CreateProductRequest.VariantRequest(null, "月付", new BigDecimal("29.90"), 4, "",
+                "标准质保", "特价", mode, kind, "UP-CODE", "通用", "{\"时长\":\"月付\"}", fields);
+        return products.create("a", new CreateProductRequest("数字商品测试", null, null, true, "", "", List.of(sku),
+                "digital", "AI 会员", "标准质保", "使用说明", mode));
+    }
+
+    private static String order(Product product, String inputs) {
+        return """
+                {"shopId":"a","productId":"%s","variantId":"%s","quantity":1,"phone":"13800000000",
+                 "paymentChannel":"wechat_qr","requestId":"%s","guestQueryToken":"%s","buyerInputs":%s,"confirmedPrice":2990}
+                """.formatted(product.id(), product.variants().getFirst().id(), UUID.randomUUID(), TOKEN, inputs);
+    }
+
+    private ResultActions place(String body) throws Exception {
+        return mvc.perform(post(PUBLIC).with(guestIp()).contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private void marked(String number) throws Exception {
+        mvc.perform(post(PUBLIC + "/{number}/mark-paid", number).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("paid_pending_confirm"));
+    }
+
+    private RequestPostProcessor guestIp() {
+        return request -> {
+            request.setRemoteAddr(guestAddress);
+            return request;
+        };
+    }
+
+    private ResultActions merchantAction(String number, String action, String body) throws Exception {
+        return mvc.perform(post("/api/merchant/orders/{number}/{action}", number, action).with(merchant("a")).with(csrf().asHeader())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private ResultActions importCards(String body) throws Exception {
+        return mvc.perform(post("/api/merchant/card-keys/batch").with(merchant("a")).with(csrf().asHeader())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private static String number(ResultActions result) throws Exception {
+        return JsonPath.read(result.andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8), "$.number");
+    }
+}

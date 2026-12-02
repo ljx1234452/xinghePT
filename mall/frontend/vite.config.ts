@@ -27,6 +27,7 @@ export default defineConfig(({ command, mode }) => ({
         live: fileURLToPath(new URL('./live.html', import.meta.url)),
         platform: fileURLToPath(new URL('./platform.html', import.meta.url)),
         orders: fileURLToPath(new URL('./orders.html', import.meta.url)),
+        digital: fileURLToPath(new URL('./digital.html', import.meta.url)),
       },
     },
   },

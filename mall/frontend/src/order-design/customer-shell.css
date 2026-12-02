@@ -53,12 +53,13 @@
 .customer-nav {
   grid-area: nav;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 4px;
   min-width: 0;
 }
 
 .customer-nav-preview { grid-template-columns: minmax(0, 86px); }
+.customer-nav-digital { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .customer-nav > a {
   display: grid;

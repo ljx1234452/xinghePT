@@ -11,6 +11,7 @@ import type { Product } from './model'
 import { addCartItem, getCustomerSession, OrderRequestError } from '../order-design/live-api'
 import { cartHref, clearPendingCart, readPendingCart, resumeCartAfterLogin, savePendingCart, takeCartNotice, type CartDraft } from '../order-design/cart-resume'
 import { shopAssistantHref } from '../order-design/support'
+import DigitalPurchase from '../digital/DigitalPurchase.vue'
 
 const {
   product, shopName, merchant, listHref, editHref, publicHref, shareHref, purchaseShop,
@@ -32,6 +33,8 @@ const added = shallowRef(false)
 const cartError = shallowRef('')
 const cartDraft = shallowRef<CartDraft>()
 const cartDialog = useTemplateRef<HTMLDialogElement>('cartDialog')
+const digitalPurchase = useTemplateRef<HTMLElement>('digitalPurchase')
+const isDigital = computed(() => product.productType === 'digital')
 const failedImages = shallowRef<ReadonlySet<string>>(new Set())
 const shareState = shallowRef<'idle' | 'copied' | 'manual'>('idle')
 const shareInput = useTemplateRef<HTMLInputElement>('shareInput')
@@ -48,7 +51,7 @@ const activePrice = computed(() => activeVariant.value?.priceCents ?? product.pr
 const activeStock = computed(() => activeVariant.value?.stock ?? product.stock)
 const canBuy = computed(() => Number.isSafeInteger(quantity.value) && quantity.value > 0 && quantity.value <= activeStock.value)
 const purchaseHref = computed(() => {
-  if (!purchaseShop || !canBuy.value) return undefined
+  if (!purchaseShop || !canBuy.value || isDigital.value) return undefined
   const params = new URLSearchParams({ shop: purchaseShop, product: product.id, quantity: String(quantity.value) })
   if (activeVariant.value?.id) params.set('variant', activeVariant.value.id)
   return `/orders.html?${params}#checkout`
@@ -172,8 +175,9 @@ async function copyLink() {
         <strong>{{ shopName }}</strong>
       </header>
 
-      <div class="preview-detail" :class="{ 'without-intro': !description, 'without-actions': merchant }">
-        <figure class="hero-cover">
+      <div class="preview-detail" :class="{ 'without-intro': !description && !isDigital, 'without-actions': merchant,
+        'digital-detail': isDigital, 'digital-no-image': isDigital && !activeImage }">
+        <figure v-if="!isDigital || activeImage" class="hero-cover">
           <img v-if="activeImage" :key="activeImage" :src="activeImage" :alt="imageAlt" @error="markImageFailed">
           <div v-else class="missing-cover">
             <span class="missing-cover-mark" aria-hidden="true"></span>
@@ -191,6 +195,9 @@ async function copyLink() {
             <p class="detail-price">{{ formatPrice(activePrice) }}</p>
             <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock === 0 }">{{ stockLabel }}</p>
           </div>
+          <p v-if="isDigital && (activeVariant?.warrantyTag || product.warrantyTag)" class="digital-warranty">
+            {{ activeVariant?.warrantyTag || product.warrantyTag }}
+          </p>
 
           <fieldset v-if="variants.length" class="detail-variants">
             <legend>款式</legend>
@@ -204,18 +211,37 @@ async function copyLink() {
                   @change="selectedVariant = variant.key"
                 >
                 <span class="detail-variant-name">{{ variant.name }}</span>
+                <span v-if="variant.badgeText" class="digital-warranty">{{ variant.badgeText }}</span>
                 <span v-if="variant.stock === 0" class="detail-variant-stock">缺货</span>
               </label>
             </div>
           </fieldset>
         </div>
 
-        <section v-if="description" class="detail-intro">
+        <section v-if="description && !isDigital" class="detail-intro">
           <component :is="merchant ? 'h3' : 'h2'" class="intro-heading">商品介绍</component>
           <p>{{ description }}</p>
         </section>
 
-        <div v-if="!merchant" class="detail-actions">
+        <div v-if="isDigital" class="detail-intro digital-supplement">
+          <section v-if="description">
+            <h2 class="intro-heading">商品介绍</h2>
+            <p>{{ description }}</p>
+          </section>
+          <section v-if="product.usageGuide">
+            <h2 class="intro-heading">使用说明</h2>
+            <p class="digital-pre">{{ product.usageGuide }}</p>
+          </section>
+          <div v-if="!merchant && purchaseShop" ref="digitalPurchase" class="digital-checkout-anchor">
+            <DigitalPurchase :key="product.id" :shop="purchaseShop" :product-id="product.id" :variant="activeVariant" />
+            <a class="preview-back" :href="shopAssistantHref(purchaseShop, 'product', product.id)">联系商家</a>
+          </div>
+        </div>
+        <div v-if="!merchant && isDigital && purchaseShop" class="detail-actions digital-buybar">
+          <button type="button" class="button primary" :disabled="!activeStock"
+            @click="digitalPurchase?.scrollIntoView({ block: 'start' })">{{ activeStock ? '立即购买' : '暂时缺货' }}</button>
+        </div>
+        <div v-if="!merchant && !isDigital" class="detail-actions">
           <label v-if="purchaseShop && activeStock" class="detail-quantity">数量
             <input v-model.number="quantity" type="number" min="1" :max="activeStock" :disabled="adding" />
           </label>
@@ -245,7 +271,7 @@ async function copyLink() {
         </div>
       </div>
     </article>
-    <dialog v-if="purchaseShop" ref="cartDialog" class="cart-confirmation" aria-labelledby="cart-confirm-title" @cancel="adding && $event.preventDefault()">
+    <dialog v-if="purchaseShop && !isDigital" ref="cartDialog" class="cart-confirmation" aria-labelledby="cart-confirm-title" @cancel="adding && $event.preventDefault()">
       <h2 id="cart-confirm-title">确认加入购物车</h2>
       <div v-if="cartDraft" class="cart-selection">
         <div class="cart-selection-image">
@@ -270,6 +296,13 @@ async function copyLink() {
 
 <style scoped>
 .preview-page { max-width: 75rem; margin-inline: auto; }
+.digital-warranty { color: #254d8d; font-size: .88rem; margin: .25rem 0; }
+.digital-buybar { display: none; }
+@media (max-width: 640px) {
+  .public-detail:has(.digital-buybar) { padding-bottom: 4.2rem; }
+  .digital-buybar { display: flex; position: fixed; z-index: 3; inset: auto 0 0; padding: .5rem 1rem max(.5rem, env(safe-area-inset-bottom)); background: #fff; border-top: 1px solid #d9e3f0; }
+  .digital-buybar button { width: 100%; }
+}
 .preview-toolbar {
   display: flex;
   align-items: flex-end;
@@ -374,6 +407,10 @@ async function copyLink() {
 .without-intro { grid-template-areas: 'photo information' 'photo actions'; grid-template-rows: auto 1fr; }
 .without-actions { grid-template-areas: 'photo information' 'intro intro'; grid-template-rows: auto auto; }
 .without-actions.without-intro { grid-template-areas: 'photo information'; grid-template-rows: auto; }
+.preview-detail.digital-detail { grid-template-areas: 'photo information' 'intro intro'; grid-template-rows: auto auto; }
+.preview-detail.digital-no-image { grid-template: 'information' 'intro' / minmax(0, 1fr); }
+.digital-supplement { display: grid; gap: 1rem; }
+.digital-checkout-anchor > a { display: inline-flex; margin-top: .75rem; }
 
 .hero-cover {
   grid-area: photo;
@@ -552,7 +589,7 @@ async function copyLink() {
 }
 
 @media (max-width: 760px) {
-  .preview-detail, .preview-detail.without-intro, .preview-detail.without-actions {
+  .preview-detail, .preview-detail.without-intro, .preview-detail.without-actions, .preview-detail.digital-detail {
     display: flex;
     flex-direction: column;
     align-items: stretch;

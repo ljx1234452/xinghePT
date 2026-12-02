@@ -1,0 +1,10 @@
+{$XINGHE_SITE_DOMAIN} {
+    encode zstd gzip
+    @home {
+        path /
+        method GET HEAD
+        not query shop=*
+    }
+    redir @home "/live.html#shop/{$XINGHE_STOREFRONT_SHOP}" 302
+    reverse_proxy mall:8818
+}

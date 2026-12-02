@@ -145,8 +145,8 @@ public class OrderService {
         for (Item item : items) total = Math.addExact(total, (long) item.price() * item.quantity());
         String number = UUID.randomUUID().toString();
         jdbc.update("""
-                INSERT INTO mall_order (number, customer_id, shop_id, request_id, status, total_cents, recipient, phone, address)
-                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                INSERT INTO mall_order (number, customer_id, shop_id, request_id, order_type, status, total_cents, recipient, phone, address)
+                VALUES (?, ?, ?, ?, 'physical', 'pending', ?, ?, ?, ?)
                 """, number, customer, shop, requestId, total,
                 delivery.recipient(), delivery.phone(), delivery.address());
         int position = 0;
@@ -336,7 +336,7 @@ public class OrderService {
 
     private String lockStatus(String scope, String owner, String number) {
         checkOrderNumber(number);
-        return jdbc.query("SELECT status FROM mall_order WHERE " + scope + " = ? AND number = ? FOR UPDATE",
+        return jdbc.query("SELECT status FROM mall_order WHERE " + scope + " = ? AND number = ? AND order_type = 'physical' FOR UPDATE",
                 (row, index) -> row.getString(1), owner, number).stream().findFirst().orElseThrow(OrderService::notFound);
     }
 
@@ -351,7 +351,7 @@ public class OrderService {
     }
 
     private Product lockProduct(String shop, String product) {
-        return jdbc.query("SELECT name, published, stock, price_cents FROM product WHERE id = ? AND tenant_id = ? FOR UPDATE",
+        return jdbc.query("SELECT name, published, stock, price_cents FROM product WHERE id = ? AND tenant_id = ? AND product_type = 'physical' FOR UPDATE",
                 (row, n) -> new Product(row.getString(1), row.getBoolean(2), row.getInt(3), row.getInt(4)), product, shop)
                 .stream().findFirst().orElseThrow(() -> conflict("商品暂不可用。"));
     }
@@ -370,7 +370,8 @@ public class OrderService {
     }
 
     private List<Order> readOrders(boolean merchant, String filter, Object... args) {
-        String sql = (merchant ? MERCHANT_QUERY : QUERY) + " WHERE " + filter + " ORDER BY o.created_at DESC, o.number DESC, i.line_number";
+        String sql = (merchant ? MERCHANT_QUERY : QUERY) + " WHERE o.order_type = 'physical' AND " + filter
+                + " ORDER BY o.created_at DESC, o.number DESC, i.line_number";
         return jdbc.query(sql, rows -> {
             var orders = new ArrayList<Order>();
             boolean more = rows.next();

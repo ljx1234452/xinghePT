@@ -95,6 +95,8 @@ class OrderFlowMySqlTest {
                 .andExpect(jsonPath("$.status").value("pending"))
                 .andExpect(jsonPath("$.totalCents").value(7980)).andReturn();
         String number = orderNumber(original);
+        assertThat(jdbc.queryForObject("SELECT order_type FROM mall_order WHERE number = ?", String.class, number))
+                .isEqualTo("physical");
 
         submit(fixture, fixture.customer(), requestId, 2).andExpect(status().isOk())
                 .andExpect(jsonPath("$.number").value(number));
@@ -281,6 +283,8 @@ class OrderFlowMySqlTest {
         String checkout = cartCheckout(requestId, first, refillRow, 600);
         String number = orderNumber(checkoutCart(fixture.customer(), checkout).andExpect(status().isOk())
                 .andExpect(jsonPath("$.items.length()").value(2)).andExpect(jsonPath("$.totalCents").value(12570)).andReturn());
+        assertThat(jdbc.queryForObject("SELECT order_type FROM mall_order WHERE number = ?", String.class, number))
+                .isEqualTo("physical");
         checkoutCart(fixture.customer(), checkout).andExpect(status().isOk()).andExpect(jsonPath("$.number").value(number));
         assertStock(fixture, 2);
         assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, refill)).isEqualTo(4);

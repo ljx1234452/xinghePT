@@ -139,9 +139,19 @@ public class SecurityConfig {
                 .build();
     }
 
-    /** 优先级 3：商家端与公共资源兜底安全链，拦截 {@code /api/merchant/**} 并开放前台静态资源与公开商城目录。 */
     @Bean
     @Order(3)
+    SecurityFilterChain digitalPublicSecurity(HttpSecurity http) throws Exception {
+        return http.securityMatcher("/api/public/**")
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .csrf(csrf -> csrf.disable()).requestCache(cache -> cache.disable())
+                .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
+                .addFilterBefore(new PublicOrderLimit(), AuthorizationFilter.class).build();
+    }
+
+    /** 商家端与公共资源兜底安全链。 */
+    @Bean
+    @Order(4)
     SecurityFilterChain merchantSecurity(HttpSecurity http, AccountCredentialsRepository accounts,
                                          PasswordEncoder passwords, UserDetailsService merchantUsers,
                                          ObjectProvider<RedisLoginAttempts> attempts) throws Exception {

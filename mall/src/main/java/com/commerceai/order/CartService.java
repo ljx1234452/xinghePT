@@ -44,7 +44,7 @@ public class CartService {
             """;
     private static final String CATALOG = """
              LEFT JOIN platform_shop s ON s.id = i.shop_id
-             LEFT JOIN product p ON p.id = i.product_id AND p.tenant_id = i.shop_id
+             LEFT JOIN product p ON p.id = i.product_id AND p.tenant_id = i.shop_id AND p.product_type = 'physical'
              LEFT JOIN product_variant v ON v.id = i.variant_key AND v.product_id = p.id
             """;
     private final JdbcTemplate jdbc;

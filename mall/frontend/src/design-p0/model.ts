@@ -4,6 +4,8 @@
  * - 提供多款式价格区间、部分缺货判定等纯函数供列表、编辑器与店铺页共用。
  */
 
+import type { DeliveryKind, DeliveryMode } from '../digital/api'
+
 /** 商品款式（SKU）：售价统一以“分”（priceCents）存储，避免浮点数精度误差 */
 export interface ProductVariant {
   id?: string
@@ -11,6 +13,14 @@ export interface ProductVariant {
   priceCents: number
   stock: number
   imageUrl: string
+  warrantyTag?: string
+  badgeText?: string
+  deliveryMode?: DeliveryMode
+  deliveryKind?: DeliveryKind
+  upstreamCode?: string
+  upstreamRace?: string
+  upstreamSkuJson?: string
+  buyerFieldsJson?: string
 }
 
 export interface ProductInput {
@@ -21,6 +31,11 @@ export interface ProductInput {
   imageUrl: string
   description: string
   variants?: ProductVariant[]
+  productType?: 'physical' | 'digital'
+  categoryName?: string
+  warrantyTag?: string
+  usageGuide?: string
+  deliveryMode?: DeliveryMode
 }
 
 /** 商品完整视图模型，`revision` 承载乐观锁版本号（真实模式下对应后端 version） */

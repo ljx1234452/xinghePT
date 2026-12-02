@@ -91,7 +91,7 @@ async function submit() {
   </header>
   <p v-if="notice" class="feedback success" role="status">{{ notice }}</p>
   <section class="card tracking" aria-label="订单进度">
-    <div class="tracking-intro"><span class="status" :class="order.status">{{ orderStatusText(order) }}</span><span class="subtle small">测试订单</span></div>
+    <div class="tracking-intro"><span class="status" :class="order.status">{{ orderStatusText(order) }}</span></div>
     <ol class="timeline">
       <li v-for="step in steps" :key="step.label" :class="{ reached: step.at }">
         <span class="step-node" aria-hidden="true"></span>

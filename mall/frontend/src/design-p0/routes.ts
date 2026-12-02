@@ -12,8 +12,9 @@ export type Route = { kind: 'list' | 'new' } | { kind: 'edit' | 'preview'; id: s
   | { kind: 'after-sales'; id?: string }
   | { kind: 'support' }
   | { kind: 'assistant' }
+  | { kind: 'digital'; tab: 'orders' | 'settings' | 'cards'; number?: string }
 
-export interface ShopFilters { keyword: string; inStock: boolean }
+export interface ShopFilters { keyword: string; inStock: boolean; category?: string }
 
 function decodeSegment(value = '') {
   try { return decodeURIComponent(value) } catch { return '' }
@@ -63,6 +64,10 @@ export function readRoute(hash: string): { route: Route; query: ListQuery } {
   if (section === 'orders' && !action && !rest.length) {
     return { route: { kind: 'orders', number: decodeSegment(id) || undefined }, query }
   }
+  if (section === 'digital' && !rest.length) {
+    const tab = id === 'settings' || id === 'cards' ? id : 'orders'
+    return { route: { kind: 'digital', tab, number: tab === 'orders' ? decodeSegment(action) || undefined : undefined }, query }
+  }
   if (section === 'after-sales' && !action && !rest.length) {
     return { route: { kind: 'after-sales', id: decodeSegment(id) || undefined }, query }
   }
@@ -88,13 +93,15 @@ export function afterSalesHref(id?: string) {
 /** 解析 C 端公开店铺目录页的关键字与“仅看有货”筛选状态 */
 export function readShopFilters(hash: string): ShopFilters {
   const params = new URLSearchParams(hash.split('?', 2)[1])
-  return { keyword: (params.get('q') ?? '').trim(), inStock: params.get('inStock') === '1' }
+  return { keyword: (params.get('q') ?? '').trim(), inStock: params.get('inStock') === '1',
+    category: (params.get('category') || '').trim().slice(0, 40) || undefined }
 }
 
 export function shopHref(shop: string, id?: string, filters?: ShopFilters) {
   const params = new URLSearchParams()
   if (filters?.keyword) params.set('q', filters.keyword)
   if (filters?.inStock) params.set('inStock', '1')
+  if (filters?.category) params.set('category', filters.category)
   const path = `#shop/${encodeURIComponent(shop)}${id ? `/${encodeURIComponent(id)}` : ''}`
   return params.size ? `${path}?${params}` : path
 }
@@ -120,6 +127,7 @@ export function routeHref(route: Route, query: ListQuery = defaultQuery) {
   switch (route.kind) {
     case 'shop': return shopHref(route.shop, route.id)
     case 'orders': return ordersHref(route.number)
+    case 'digital': return '#digital/' + route.tab + (route.number ? '/' + encodeURIComponent(route.number) : '')
     case 'after-sales': return afterSalesHref(route.id)
     case 'support': return '#support'
     case 'assistant': return '#assistant'

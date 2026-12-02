@@ -1,0 +1,112 @@
+<script setup lang="ts">
+import { computed, reactive, shallowRef, watch } from 'vue'
+import { formatPrice } from '../format-price'
+import { getCustomerSession } from '../order-design/live-api'
+import type { ProductVariant } from '../design-p0/model'
+import { buyerFields, channelNames, message, newGuestToken, orderHref, paymentInfo, placeOrder, rememberToken,
+  rememberedToken, DigitalRequestError, type BuyerOrder, type PaymentChannel, type PaymentInfo } from './api'
+import DigitalOrderView from './DigitalOrderView.vue'
+
+const props = defineProps<{ shop: string; productId: string; variant?: ProductVariant }>()
+const payment = shallowRef<PaymentInfo>()
+const loading = shallowRef(true)
+const busy = shallowRef(false)
+const error = shallowRef('')
+const phone = shallowRef('')
+const quantity = shallowRef(1)
+const inputs = reactive<Record<string, string>>({})
+const placed = shallowRef<{ order: BuyerOrder; token?: string }>()
+const fields = computed(() => buyerFields(props.variant?.buyerFieldsJson))
+const recharge = computed(() => props.variant?.deliveryKind === 'direct_recharge')
+const channels = computed(() => {
+  const result: PaymentChannel[] = []
+  if (payment.value?.wechatEnabled) result.push('wechat_qr')
+  if (payment.value?.alipayEnabled) result.push('alipay_qr')
+  return result
+})
+const maximum = computed(() => recharge.value ? Math.min(1, props.variant?.stock ?? 0) : Math.min(100, props.variant?.stock ?? 0))
+const total = computed(() => (props.variant?.priceCents ?? 0) * (Number(quantity.value) || 0))
+const channelSelection = shallowRef<PaymentChannel>('wechat_qr')
+const session = shallowRef<Awaited<ReturnType<typeof getCustomerSession>>>()
+let attempt: { fingerprint: string; id: string; token?: string } | undefined
+
+watch(() => props.shop, async (shop, _previous, onCleanup) => {
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  loading.value = true
+  error.value = ''
+  try {
+    const info = await paymentInfo(shop, controller.signal)
+    if (controller.signal.aborted) return
+    payment.value = info
+    channelSelection.value = info.wechatEnabled ? 'wechat_qr' : 'alipay_qr'
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = message(cause)
+  } finally {
+    if (!controller.signal.aborted) loading.value = false
+  }
+}, { immediate: true })
+
+watch(() => props.variant?.id, () => {
+  quantity.value = 1
+  for (const key of Object.keys(inputs)) delete inputs[key]
+})
+
+async function submit(event: SubmitEvent) {
+  const channel = (event.submitter as HTMLButtonElement | null)?.value as PaymentChannel | undefined
+  const variant = props.variant
+  if (busy.value || !variant?.id || quantity.value < 1 || quantity.value > maximum.value) return
+  const selectedChannel = channel || channelSelection.value
+  busy.value = true
+  error.value = ''
+  const input = {
+    shopId: props.shop, productId: props.productId, variantId: variant.id, quantity: quantity.value,
+    phone: phone.value.trim(), paymentChannel: selectedChannel, buyerInputs: { ...inputs }, confirmedPrice: variant.priceCents,
+  }
+  try {
+    if (session.value === undefined) session.value = await getCustomerSession()
+    const fingerprint = (session.value ? 'customer:' : 'guest:') + JSON.stringify(input)
+    if (attempt?.fingerprint !== fingerprint) {
+      attempt = { fingerprint, id: crypto.randomUUID(), token: !session.value ? newGuestToken() : undefined }
+    }
+    const result = await placeOrder({ ...input, requestId: attempt.id, guestQueryToken: attempt.token }, session.value ?? undefined)
+    if (attempt.token) rememberToken(result.number, attempt.token)
+    placed.value = { order: result, token: attempt.token }
+    const next = orderHref(result.number, result.shopId)
+    // For browsers that reject sessionStorage, keep the authorized receipt on this page.
+    if (!attempt.token || rememberedToken(result.number)) window.location.assign(next)
+  } catch (cause) {
+    if (cause instanceof DigitalRequestError && cause.status === 401) session.value = undefined
+    if (!placed.value) error.value = message(cause)
+  } finally { busy.value = false }
+}
+</script>
+
+<template>
+  <section v-if="!placed" class="digital-purchase" aria-labelledby="digital-purchase-heading">
+    <h2 id="digital-purchase-heading">购买此规格</h2>
+    <p v-if="loading" role="status">正在读取付款方式…</p>
+    <p v-if="error" class="digital-error" role="alert">{{ error }}</p>
+    <p v-if="!loading && !channels.length && !error">当前暂无可用的付款方式。</p>
+    <form v-if="channels.length" class="digital-purchase-form" :aria-busy="busy" @submit.prevent="submit">
+      <fieldset :disabled="busy || maximum < 1">
+        <label>手机号
+          <input v-model="phone" type="tel" inputmode="numeric" autocomplete="tel-national" required pattern="1[0-9]{10}" maxlength="11" placeholder="用于订单联系" />
+        </label>
+        <label v-for="field in fields" :key="field.name">{{ field.label }}
+          <input v-model="inputs[field.name]" :type="field.name.toLowerCase().includes('email') ? 'email' : 'text'"
+            :required="field.required" :placeholder="field.placeholder" maxlength="512" />
+        </label>
+        <label v-if="!recharge">数量
+          <input v-model.number="quantity" type="number" inputmode="numeric" min="1" :max="maximum" required />
+        </label>
+        <p class="digital-purchase-total">应付 <strong>{{ formatPrice(total) }}</strong></p>
+        <div class="digital-actions">
+          <button v-for="entry in channels" :key="entry" class="button primary" type="submit" :value="entry">{{ channelNames[entry] }}</button>
+        </div>
+      </fieldset>
+    </form>
+    <p v-if="maximum < 1" class="digital-muted">该规格暂时缺货</p>
+  </section>
+  <DigitalOrderView v-else :key="placed.order.number" :order-number="placed.order.number" :query-token="placed.token" :initial="placed.order" />
+</template>

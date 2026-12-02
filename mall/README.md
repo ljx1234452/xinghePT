@@ -118,6 +118,20 @@ Redis 缓存不可读写时，商品查询可回 MySQL。旧缓存最多保留�
 
 `scripts/migrations/001` 至 `004` 为历史升级脚本。仅在仍缺少这些变更的老库上，先把备份恢复到独立测试库，按编号补齐缺失的历史变更并验证，再执行正式切换。Flyway 自动登记基线时会跳过 V1 的建表语句。
 
+## 数字商品营业配置
+
+商家在商品编辑页选择「数字商品」，配置分组、使用说明和规格交付方式。「数字发货」入口提供订单、收款与通知、本地卡密池。至少保存一个收款码后，买家可在公开商品详情下单。直充订单由店主核验充值结果后标记完成。
+
+上游采购使用 `XINGHE_UPSTREAM_ENABLED`、`XINGHE_UPSTREAM_SHOP_ID`、`XINGHE_UPSTREAM_APP_ID`、`XINGHE_UPSTREAM_APP_KEY` 启用。店铺编号用于将余额账号绑定到对应店铺。商家在商品规格中绑定上游对接码，并核对规格选项和买家字段。
+
+生产 Docker Compose 配置位于 `deploy/`。在目标服务器配置域名解析和 HTTP/HTTPS 入站访问，复制 `deploy/.env.example` 为 `deploy/.env` 后填入域名、前台店铺、数据库密码及初始管理员。已有数据库先备份并演练 Flyway V3/V4 升级。部署使用：
+
+```sh
+docker compose --env-file deploy/.env -f deploy/compose.yaml up --build -d
+```
+
+前台主页按 `XINGHE_STOREFRONT_SHOP` 跳转，商家入口为 `/live.html`，游客查单为 `/digital.html`。Caddy 在域名指向服务器后申请 HTTPS 证书。MySQL 数据和证书由 Docker 卷持久化。
+
 ## Java 测试
 
 在项目根目录运行 `.\mvnw.cmd test` 可检查商品服务、表单校验和商家接口的权限。这组测试无需启动 MySQL。

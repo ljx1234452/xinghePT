@@ -40,7 +40,12 @@ public record CreateProductRequest(
         String description,
 
         @Size(max = 20, message = "一个商品最多可以添加 20 个款式")
-        List<@NotNull(message = "款式不能为空") @Valid VariantRequest> variants
+        List<@NotNull(message = "款式不能为空") @Valid VariantRequest> variants,
+        @Size(max = 16) String productType,
+        @Size(max = 40) String categoryName,
+        @Size(max = 40) String warrantyTag,
+        @Size(max = 20000) String usageGuide,
+        @Size(max = 20) String deliveryMode
 ) {
     public CreateProductRequest {
         if (name != null) name = name.strip();
@@ -49,6 +54,11 @@ public record CreateProductRequest(
     public CreateProductRequest(String name, BigDecimal price, Integer stock, Boolean published,
                                 String imageUrl, String description) {
         this(name, price, stock, published, imageUrl, description, null);
+    }
+
+    public CreateProductRequest(String name, BigDecimal price, Integer stock, Boolean published,
+                                String imageUrl, String description, List<VariantRequest> variants) {
+        this(name, price, stock, published, imageUrl, description, variants, null, null, null, null, null);
     }
 
     @AssertTrue(message = "单款商品须填写售价和库存")
@@ -66,10 +76,22 @@ public record CreateProductRequest(
             @Digits(integer = 7, fraction = 2, message = "款式售价最多 7 位整数和 2 位小数") BigDecimal price,
             @NotNull(message = "请输入款式库存")
             @Min(value = 0, message = "款式库存不能小于 0") Integer stock,
-            @Size(max = ProductCover.MAX_URL_LENGTH, message = "款式照片不能超过 1 MB") String imageUrl
+            @Size(max = ProductCover.MAX_URL_LENGTH, message = "款式照片不能超过 1 MB") String imageUrl,
+            @Size(max = 40) String warrantyTag,
+            @Size(max = 24) String badgeText,
+            @Size(max = 20) String deliveryMode,
+            @Size(max = 20) String deliveryKind,
+            @Size(max = 64) String upstreamCode,
+            @Size(max = 80) String upstreamRace,
+            @Size(max = 4000) String upstreamSkuJson,
+            @Size(max = 8000) String buyerFieldsJson
     ) {
         public VariantRequest {
             if (name != null) name = name.strip();
+        }
+
+        public VariantRequest(String id, String name, BigDecimal price, Integer stock, String imageUrl) {
+            this(id, name, price, stock, imageUrl, null, null, null, null, null, null, null, null);
         }
     }
 }

@@ -10,6 +10,8 @@ import { computed, nextTick, onMounted, onUnmounted, shallowRef, useTemplateRef,
 import MerchantPasswordChange from '../MerchantPasswordChange.vue'
 import ProductEditor from './ProductEditor.vue'
 import MerchantOrders from './MerchantOrders.vue'
+import MerchantDigitalWorkspace from '../digital/MerchantDigitalWorkspace.vue'
+import { orderHref as guestOrderHref } from '../digital/api'
 import MerchantAfterSales from './MerchantAfterSales.vue'
 import MerchantAssistant from './MerchantAssistant.vue'
 import MerchantNavIcon from './MerchantNavIcon.vue'
@@ -50,6 +52,7 @@ const route = computed(() => locationState.value.route)
 const query = computed(() => locationState.value.query)
 const lastProductQuery = shallowRef(defaultQuery)
 const orderSection = computed(() => route.value.kind === 'orders')
+const digitalSection = computed(() => route.value.kind === 'digital')
 const afterSaleSection = computed(() => route.value.kind === 'after-sales')
 const assistantSection = computed(() => route.value.kind === 'assistant')
 const supportSection = computed(() => route.value.kind === 'support')
@@ -72,6 +75,8 @@ const customerPages = computed(() => '/orders.html' + (publicShop.value ? '?shop
 const isPublic = computed(() => route.value.kind === 'shop')
 const isEditor = computed(() => route.value.kind === 'new' || route.value.kind === 'edit')
 const publicProducts = shallowRef<Product[]>([])
+const digitalStorefront = computed(() => activeProduct.value?.productType === 'digital'
+  || (publicProducts.value.length > 0 && publicProducts.value.every(product => product.productType === 'digital')))
 const publicDirectory = shallowRef<api.PublicShopSummary[]>()
 const currentPublicShop = computed(() => publicDirectory.value?.find(store => store.id === publicShop.value))
 const publicFilters = computed(() => readShopFilters(hash.value))
@@ -841,6 +846,9 @@ onUnmounted(() => {
         <a v-if="live" :href="afterSalesHref()" :aria-current="afterSaleSection ? 'page' : undefined">
           <MerchantNavIcon name="after-sales" /><span>售后管理</span>
         </a>
+        <a v-if="live" href="#digital/orders" :aria-current="digitalSection ? 'page' : undefined">
+          <MerchantNavIcon name="orders" /><span>数字发货</span>
+        </a>
         <a v-if="live" href="#support" :aria-current="supportSection ? 'page' : undefined">
           <MerchantNavIcon name="support" /><span>客服</span>
         </a>
@@ -880,6 +888,7 @@ onUnmounted(() => {
           </template>
           <strong v-else-if="session && assistantSection">智能客服</strong>
           <strong v-else-if="session && supportSection">客服工作台</strong>
+          <strong v-else-if="session && digitalSection">数字发货</strong>
           <template v-else>
             <a v-if="session && route.kind !== 'list'" :href="listHref">商品管理</a>
             <strong v-else>{{ session ? '商品管理' : passwordRequired ? '修改临时密码' : '登录' }}</strong>
@@ -913,7 +922,8 @@ onUnmounted(() => {
       </header>
 
       <CustomerHeader v-else :store-href="currentPublicShop ? returnToShop : shopHref(publicDirectory?.[0]?.id ?? 'a')"
-        :customer-pages="live ? customerPages : undefined" current="store">
+        :customer-pages="live ? customerPages : undefined" :order-query-href="guestOrderHref(undefined, publicShop)"
+        :digital-only="digitalStorefront" current="store">
         <a v-if="session && merchantReturnHref" :href="merchantReturnHref">返回商家工作台</a>
       </CustomerHeader>
 
@@ -970,6 +980,8 @@ onUnmounted(() => {
         <MerchantOrders v-if="live && session && liveSession && !isPublic" v-show="orderSection" :key="session"
           :active="orderSection" :number="orderNumber" :session="liveSession" :handle-session-error="handleSessionError"
           @navigate="openMerchantOrder" />
+        <MerchantDigitalWorkspace v-if="live && liveSession && session && route.kind === 'digital'" :key="session"
+          :session="liveSession" :tab="route.tab" :number="route.number" />
         <MerchantAfterSales v-if="live && liveSession && afterSaleSection" :id="afterSaleId" :session="liveSession" :handle-session-error="handleSessionError" />
         <MerchantAssistant v-if="live && session && liveSession && assistantSection" :key="session" :session="liveSession" :handle-session-error="handleSessionError" />
         <SupportWorkspace v-if="live && session && liveSession && supportSection" :key="session" role="merchant" :session="liveSession" :handle-session-error="handleSessionError" />
@@ -981,7 +993,7 @@ onUnmounted(() => {
           @toggle-selection="toggleSelection" @toggle-page-selection="togglePageSelection" @clear-selection="clearSelection"
           @batch-publication="confirmBatch" @unpublish-out-of-stock="confirmOutOfStock" />
 
-        <section v-else-if="session && !isPublic && !orderSection && !afterSaleSection && !supportSection && !assistantSection && route.kind !== 'list' && (readError || loading || missing) && !editorReady" class="state-panel"
+        <section v-else-if="session && !isPublic && !orderSection && !digitalSection && !afterSaleSection && !supportSection && !assistantSection && route.kind !== 'list' && (readError || loading || missing) && !editorReady" class="state-panel"
           :role="readError || missing ? 'alert' : 'status'">
           <div class="state-symbol" aria-hidden="true">{{ loading ? '…' : '!' }}</div>
           <h1>{{ loading ? '正在加载商品' : missing ? '无法访问该商品' : '商品加载失败' }}</h1>
@@ -992,6 +1004,7 @@ onUnmounted(() => {
         </section>
 
         <ProductEditor v-if="editorReady && isEditor" v-show="session" :key="editorKey" :product="activeProduct" :busy="saving" :error="saveError"
+          :session="liveSession ?? undefined"
           :conflict="conflict" :field-errors="saveFieldErrors" @save="save" @cancel="navigate(listHref, { focus: true })"
           @reload="reloadEditor" @dirty="editorDirty = $event" @pending-image="pendingImage = $event" />
 
@@ -1001,9 +1014,10 @@ onUnmounted(() => {
         <template v-if="route.kind === 'shop'">
           <PublicShop v-if="currentPublicShop && !route.id && !missingShop" :shop-name="currentPublicShop.name"
             :contact-href="live ? shopAssistantHref(route.shop) : undefined"
-            :products="publicProducts" :keyword="publicFilters.keyword" :in-stock="publicFilters.inStock"
+            :products="publicProducts" :keyword="publicFilters.keyword" :in-stock="publicFilters.inStock" :category="publicFilters.category"
             :loading="loading" :error="readError" :detail-href="publicDetailHref"
-            @search="keyword => changePublicFilters({ keyword })" @stock="inStock => changePublicFilters({ inStock })" @retry="loadCurrent" />
+            @search="keyword => changePublicFilters({ keyword })" @stock="inStock => changePublicFilters({ inStock })"
+            @category="category => changePublicFilters({ category })" @retry="loadCurrent" />
           <ProductPreview v-else-if="currentPublicShop && activeProduct && route.id && !loading && !readError"
             :product="activeProduct" :shop-name="currentPublicShop.name" :merchant="false" :list-href="returnToShop"
             :share-href="publicShareHref(route.shop, route.id)" :purchase-shop="live ? route.shop : undefined" />

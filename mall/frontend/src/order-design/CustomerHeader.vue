@@ -12,6 +12,8 @@ const { messagesEnabled = true } = defineProps<{
   customerPages?: string
   current?: 'store' | 'orders' | 'cart' | 'addresses' | 'messages'
   messagesEnabled?: boolean
+  orderQueryHref?: string
+  digitalOnly?: boolean
 }>()
 </script>
 
@@ -22,13 +24,17 @@ const { messagesEnabled = true } = defineProps<{
         <span class="customer-brand-mark" aria-hidden="true">星</span>
         <span>星河商城</span>
       </a>
-      <nav class="customer-nav" aria-label="顾客导航" :class="{ 'customer-nav-preview': customerPages === undefined }">
+      <nav class="customer-nav" aria-label="顾客导航" :class="{ 'customer-nav-preview': customerPages === undefined,
+        'customer-nav-digital': digitalOnly && customerPages !== undefined }">
         <a :href="storeHref" :aria-current="current === 'store' ? 'page' : undefined">返回店铺</a>
         <template v-if="customerPages !== undefined">
           <a :href="customerPages + '#orders'" :aria-current="current === 'orders' ? 'page' : undefined">我的订单</a>
-          <a :href="customerPages + '#cart'" :aria-current="current === 'cart' ? 'page' : undefined">购物车</a>
-          <a :href="customerPages + '#addresses'" :aria-current="current === 'addresses' ? 'page' : undefined">地址簿</a>
-          <CustomerMessagesLink :active="current === 'messages'" :enabled="messagesEnabled" />
+          <a :href="orderQueryHref || '/digital.html'">订单查询</a>
+          <template v-if="!digitalOnly">
+            <a :href="customerPages + '#cart'" :aria-current="current === 'cart' ? 'page' : undefined">购物车</a>
+            <a :href="customerPages + '#addresses'" :aria-current="current === 'addresses' ? 'page' : undefined">地址簿</a>
+            <CustomerMessagesLink :active="current === 'messages'" :enabled="messagesEnabled" />
+          </template>
         </template>
       </nav>
       <div class="customer-header-actions"><slot /></div>
