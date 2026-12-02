@@ -4,7 +4,7 @@ export type PaymentChannel = 'wechat_qr' | 'alipay_qr'
 export type DeliveryMode = 'upstream_api' | 'local_pool' | 'manual'
 export type DeliveryKind = 'card_secret' | 'direct_recharge'
 export type DigitalStatus = 'unpaid' | 'paid_pending_confirm' | 'fulfilling' | 'reconcile_required'
-  | 'delivering' | 'fulfill_failed' | 'delivered' | 'cancelled'
+  | 'delivering' | 'fulfill_failed' | 'refund_pending' | 'delivered' | 'cancelled'
 
 export const statusLabels: Record<DigitalStatus, string> = {
   unpaid: '待付款',
@@ -13,6 +13,7 @@ export const statusLabels: Record<DigitalStatus, string> = {
   reconcile_required: '店主核对中',
   delivering: '发货中',
   fulfill_failed: '需要店主处理',
+  refund_pending: '退款处理中',
   delivered: '已发货',
   cancelled: '已取消',
 }
@@ -27,6 +28,8 @@ export interface Settings {
   notifyWebhookUrl: string | null; lowBalanceThresholdCents: number
 }
 
+export type OrderCloseKind = 'expired' | 'merchant_cancelled' | 'refunded'
+
 export interface BuyerOrder {
   number: string; shopId: string; shopName: string; productId: string; itemName: string; variantName: string
   quantity: number; totalCents: number; status: DigitalStatus; paymentChannel: PaymentChannel; deliveryKind: DeliveryKind
@@ -34,6 +37,7 @@ export interface BuyerOrder {
   deliveryNote: string | null; usageGuide: string | null; maskedRecipient: string | null; createdAt: string
   buyerMarkedPaidAt: string | null; confirmedPaidAt: string | null; deliveredAt: string | null
   paymentQrId: string | null; paymentReviewRequired: boolean; paymentExpiresAt: string
+  merchantViewedAt: string | null; closedAt: string | null; closeKind: OrderCloseKind | null; cancelReason: string | null
 }
 
 export interface MerchantOrder {
@@ -44,6 +48,7 @@ export interface MerchantOrder {
   deliveredAt: string | null; verifiedBy: string | null; verificationNote: string | null; upstreamRequestNo: string | null
   upstreamTradeNo: string | null; upstreamCostCents: number | null; upstreamStatus: string | null; upstreamError: string | null
   resolvedBy: string | null; resolutionNote: string | null; paymentQrLabel: string | null
+  closedAt: string | null; closeKind: OrderCloseKind | null; cancelReason: string | null; refundPreviousStatus: DigitalStatus | null
 }
 
 export interface PlaceOrder {
@@ -162,14 +167,6 @@ export function newGuestToken() {
 }
 
 export { newRequestId } from '../request-id'
-
-export function rememberToken(number: string, token: string) {
-  try { sessionStorage.setItem('xinghe:guest-order:' + number, token) } catch { /* private browser storage */ }
-}
-
-export function rememberedToken(number: string) {
-  try { return sessionStorage.getItem('xinghe:guest-order:' + number) || undefined } catch { return undefined }
-}
 
 export function buyerFields(raw?: string | null): BuyerField[] {
   if (!raw) return []

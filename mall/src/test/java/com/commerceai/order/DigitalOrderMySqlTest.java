@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.time.LocalDateTime;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -66,6 +67,7 @@ class DigitalOrderMySqlTest {
     @Autowired private ProductService products;
     @Autowired private UpstreamScheduler scheduler;
     @Autowired private FixedPaymentQr paymentQr;
+    @Autowired private DigitalOrderStore digitalStore;
     @Autowired private CustomerAccounts accounts;
     @Autowired private ApplicationEvents events;
     @MockitoBean private AiviphaoClient upstream;
@@ -443,6 +445,111 @@ class DigitalOrderMySqlTest {
         merchantAction(second, "confirm-and-deliver", command.replace(arrival.toString(), arrival.plusSeconds(1).toString())
                         .replace("image/png", "IMAGE/PNG"))
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.detail").value("这张收款截图已登记，请换用单笔账单截图"));
+    }
+
+    @Test
+    void firstMerchantReadAndRefundMaintainBuyerProgressAndRestoreStockOnce() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String code = createFixedQr("退款留证测试码", 2990);
+        verifyQr(code);
+        String order = number(place(order(product, "{}")));
+        marked(order);
+        String detail = "/api/merchant/digital-orders/{number}";
+        mvc.perform(get(detail, order).with(merchant("b"))).andExpect(status().isNotFound());
+        mvc.perform(get(PUBLIC + "/{number}", order).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.merchantViewedAt").doesNotExist());
+        mvc.perform(get(detail, order).with(merchant("a"))).andExpect(status().isOk());
+        var firstRead = jdbc.queryForObject("SELECT merchant_viewed_at FROM mall_order WHERE number = ?", java.sql.Timestamp.class, order);
+        assertThat(firstRead).isNotNull();
+        mvc.perform(get(detail, order).with(merchant("a"))).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT merchant_viewed_at FROM mall_order WHERE number = ?", java.sql.Timestamp.class, order))
+                .isEqualTo(firstRead);
+        mvc.perform(get(PUBLIC + "/{number}", order).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.merchantViewedAt").isString())
+                .andExpect(jsonPath("$.upstreamTradeNo").doesNotHaveJsonPath());
+        refundAction(order, "start-refund", "{}", "b").andExpect(status().isNotFound());
+        refundAction(order, "start-refund", "{}", "a").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("refund_pending"));
+        merchantAction(order, "confirm-and-deliver", "{\"mode\":\"manual\",\"manualSecret\":\"should-not-deliver\"}")
+                .andExpect(status().isConflict());
+        refundAction(order, "refund-and-cancel", "{\"refunded\":true,\"reason\":\"仅填写说明\"}", "a")
+                .andExpect(status().isBadRequest());
+
+        var now = LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
+        String reason = "已按原付款渠道退回。".repeat(12);
+        String refund = """
+                {"reason":"%s","refunded":true,"refundCents":2990,"refundedAt":"%s","refundReference":"refund-test",
+                 "payment":{"qrId":"%s","receivedAt":"%s","receivedCents":2990,"proofImageUrl":"%s"}}
+                """.formatted(reason, now, code, now, codeImage());
+        refundAction(order, "refund-and-cancel", refund.replace("\"refundCents\":2990", "\"refundCents\":100"), "a")
+                .andExpect(status().isBadRequest());
+        for (int attempt = 0; attempt < 2; attempt++) {
+            refundAction(order, "refund-and-cancel", refund, "a").andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("cancelled")).andExpect(jsonPath("$.closeKind").value("refunded"));
+        }
+        mvc.perform(get(PUBLIC + "/{number}", order).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.closedAt").isString()).andExpect(jsonPath("$.cancelReason").value(reason))
+                .andExpect(jsonPath("$.refundReference").doesNotHaveJsonPath()).andExpect(jsonPath("$.deliverySecret").doesNotExist());
+        assertThat(jdbc.queryForObject("SELECT outcome FROM payment_receipt WHERE order_number = ?", String.class, order)).isEqualTo("refunded");
+        assertThat(jdbc.queryForObject("SELECT refund_reference FROM payment_receipt WHERE order_number = ?", String.class, order)).isEqualTo("refund-test");
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
+    }
+
+    @Test
+    void refundLockProtectsUnresolvedUpstreamAndResumesOriginalStatus() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String order = number(place(order(product, "{}")));
+        marked(order);
+        for (String unsafe : List.of("fulfilling", "reconcile_required", "delivering", "delivered")) {
+            jdbc.update("UPDATE mall_order SET status = ?, delivery_mode = 'upstream_api' WHERE number = ?", unsafe, order);
+            refundAction(order, "start-refund", "{}", "a").andExpect(status().isConflict());
+        }
+        jdbc.update("""
+                UPDATE mall_order SET status = 'fulfill_failed', upstream_request_no = '012345678901234567',
+                    upstream_status = 'refunded' WHERE number = ?
+                """, order);
+        refundAction(order, "start-refund", "{}", "a").andExpect(status().isOk())
+                .andExpect(jsonPath("$.refundPreviousStatus").value("fulfill_failed"));
+        refundAction(order, "resume-after-refund", "{}", "a").andExpect(status().isBadRequest());
+        refundAction(order, "resume-after-refund", "{\"noRefund\":true}", "a").andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("fulfill_failed"));
+
+        var now = LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
+        jdbc.update("""
+                INSERT INTO payment_receipt (channel, transaction_no, order_number, received_cents, recorded_by, outcome, received_at)
+                VALUES ('wechat_qr', 'existing-confirmed-payment', ?, 2990, 'merchant-a', 'confirmed', ?)
+                """, order, now);
+        refundAction(order, "start-refund", "{}", "a").andExpect(status().isOk());
+        refundAction(order, "refund-and-cancel", """
+                {"reason":"上游已退款，现已原路退回买家款项","refunded":true,"refundCents":2990,"refundedAt":"%s"}
+                """.formatted(now), "a").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("cancelled"));
+        assertThat(jdbc.queryForObject("SELECT outcome FROM payment_receipt WHERE order_number = ?", String.class, order)).isEqualTo("refunded");
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
+    }
+
+    @Test
+    void upstreamStockCannotRestoreUnitsHeldByRefundOrCreateStockOnClosure() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String order = number(place(order(product, "{}")));
+        marked(order);
+        refundAction(order, "start-refund", "{}", "a").andExpect(status().isOk());
+        String variant = product.variants().getFirst().id();
+        String sku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, variant);
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 1)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 0)).isTrue();
+        var now = LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
+        refundAction(order, "refund-and-cancel", """
+                {"reason":"已原路退款","refunded":true,"refundCents":2990,"refundedAt":"%s",
+                 "payment":{"receivedAt":"%s","receivedCents":2990}}
+                """.formatted(now, now), "a").andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 1)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(1);
+    }
+
+    private ResultActions refundAction(String number, String action, String body, String shop) throws Exception {
+        return mvc.perform(post("/api/merchant/digital-orders/{number}/{action}", number, action)
+                .with(merchant(shop)).with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     private static String codeImage() throws Exception {

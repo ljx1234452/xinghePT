@@ -241,6 +241,25 @@ class MerchantDigitalController {
         return noStore(fulfillment.completeRecharge(merchant.tenantId(), number, merchant.username(), input));
     }
 
+    @PostMapping("/api/merchant/digital-orders/{number}/start-refund")
+    ResponseEntity<DigitalOrders.MerchantView> startRefund(HttpServletRequest request, @PathVariable String number,
+                                                            @RequestBody DigitalOrders.BeginRefund input) {
+        return noStore(orders.beginRefund(shop(request), number, input));
+    }
+
+    @PostMapping("/api/merchant/digital-orders/{number}/resume-after-refund")
+    ResponseEntity<DigitalOrders.MerchantView> resumeAfterRefund(HttpServletRequest request, @PathVariable String number,
+                                                                  @RequestBody DigitalOrders.ResumeRefund input) {
+        return noStore(orders.resumeAfterRefund(shop(request), number, input));
+    }
+
+    @PostMapping("/api/merchant/digital-orders/{number}/refund-and-cancel")
+    ResponseEntity<DigitalOrders.MerchantView> refundAndCancel(HttpServletRequest request, @PathVariable String number,
+                                                                @RequestBody DigitalOrders.CloseRefund input) {
+        var merchant = MerchantIdentity.require(request);
+        return noStore(orders.closeRefund(merchant.tenantId(), number, input, merchant.username()));
+    }
+
     @PostMapping("/api/merchant/digital-orders/{number}/cancel")
     ResponseEntity<DigitalOrders.MerchantView> cancel(HttpServletRequest request, @PathVariable String number) {
         return noStore(orders.cancel(shop(request), number));

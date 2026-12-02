@@ -4,10 +4,14 @@ import { copyText } from '../copy-text'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
 import { buyerOrder, channelNames, markPaid, message, paymentAction, paymentIssueNames, statusLabels, type BuyerOrder, type PaymentIssue } from './api'
+import OrderProgress from './OrderProgress.vue'
 import './digital.css'
 
 const props = defineProps<{ orderNumber: string; queryToken?: string; initial?: BuyerOrder }>()
+const emit = defineEmits<{ loaded: [order: BuyerOrder] }>()
 const order = shallowRef<BuyerOrder>()
+const lastRefresh = shallowRef<Date>()
+const refreshFailed = shallowRef(false)
 const error = shallowRef('')
 const copyStatus = shallowRef('')
 const busy = shallowRef(false)
@@ -35,7 +39,7 @@ watch(() => order.value?.status === 'unpaid', (unpaid, _previous, onCleanup) => 
   onCleanup(() => window.clearInterval(timer))
 })
 
-const tracking = new Set(['paid_pending_confirm', 'fulfilling', 'reconcile_required', 'delivering'])
+const tracking = new Set(['paid_pending_confirm', 'fulfilling', 'reconcile_required', 'delivering', 'fulfill_failed', 'refund_pending'])
 const paymentBlocked = computed(() => debitReported.value || order.value?.paymentReviewRequired)
 const recharge = computed(() => order.value?.deliveryKind === 'direct_recharge')
 const status = computed(() => {
@@ -65,11 +69,18 @@ watch(() => [props.orderNumber, props.queryToken] as const, ([number, token], _p
     try {
       const response = await buyerOrder(number, token, controller.signal)
       if (current === generation) {
+        const firstRead = lastRefresh.value === undefined
         order.value = response
+        lastRefresh.value = new Date()
+        refreshFailed.value = false
         error.value = ''
+        if (firstRead) emit('loaded', response)
       }
     } catch (cause) {
-      if (current === generation && !controller.signal.aborted) error.value = message(cause)
+      if (current === generation && !controller.signal.aborted) {
+        refreshFailed.value = true
+        error.value = message(cause)
+      }
     } finally {
       inFlight = false
       if (current === generation && !controller.signal.aborted) {
@@ -82,6 +93,8 @@ watch(() => [props.orderNumber, props.queryToken] as const, ([number, token], _p
   debitReported.value = false
   issueStatus.value = ''
   imageFailed.value = false
+  lastRefresh.value = undefined
+  refreshFailed.value = false
   order.value = props.initial
   error.value = ''
   copyStatus.value = ''
@@ -167,6 +180,8 @@ async function copy(value: string) {
         <button type="button" class="button secondary" @click="copy(order.number)">复制订单号</button>
       </div>
 
+      <OrderProgress v-if="order.status !== 'unpaid'" :order="order" :last-refresh="lastRefresh"
+        :refresh-failed="refreshFailed" :polling="tracking.has(order.status)" />
       <div v-if="order.status === 'unpaid'" class="digital-paybox">
         <h2>{{ channelNames[order.paymentChannel] }}收银台</h2>
         <p v-if="timedOut" role="status">付款时间已到，正在确认订单状态。已经付款请点击「我已支付」或联系店主核对。</p>
@@ -198,9 +213,10 @@ async function copy(value: string) {
       </div>
       <div v-else class="digital-progress">
         <p v-if="order.status === 'paid_pending_confirm'">已提交付款信息，店主核实到账后开始发货。</p>
-        <p v-else-if="order.status === 'cancelled'">订单已取消。若已完成转账，请联系店主核对。</p>
+        <p v-else-if="order.status === 'cancelled' && order.closeKind !== 'refunded'">若已完成转账，请联系店主核对。</p>
+        <p v-else-if="order.status === 'refund_pending'">请留意原付款渠道的退款状态。</p>
         <p v-else-if="order.status === 'fulfill_failed'">店主正在处理履约问题。</p>
-        <p v-else>进度会自动更新。发货完成后可在这里查看交付结果。</p>
+        <p v-else-if="order.status !== 'cancelled'">发货完成后可在这里查看交付结果。</p>
         <button type="button" class="button secondary" @click="refresh?.()">刷新进度</button>
       </div>
 

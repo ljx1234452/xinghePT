@@ -3,8 +3,9 @@ import { computed, reactive, shallowRef, watch } from 'vue'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
 import type { ProductVariant } from '../design-p0/model'
-import { buyerFields, channelNames, message, newGuestToken, newRequestId, orderHref, paymentInfo, placeOrder, rememberToken,
-  rememberedToken, DigitalRequestError, type BuyerOrder, type PaymentChannel, type PaymentInfo } from './api'
+import { buyerFields, channelNames, message, newGuestToken, newRequestId, orderHref, paymentInfo, placeOrder,
+  DigitalRequestError, type BuyerOrder, type PaymentChannel, type PaymentInfo } from './api'
+import { rememberRecentOrder, rememberedToken } from './guest-orders'
 import DigitalOrderView from './DigitalOrderView.vue'
 
 const props = defineProps<{ shop: string; productId: string; variant?: ProductVariant }>()
@@ -73,7 +74,7 @@ async function submit(event: SubmitEvent) {
       attempt = { fingerprint, id: newRequestId(), token: !session.value ? newGuestToken() : undefined }
     }
     const result = await placeOrder({ ...input, requestId: attempt.id, guestQueryToken: attempt.token }, session.value ?? undefined)
-    if (attempt.token) rememberToken(result.number, attempt.token)
+    if (attempt.token) rememberRecentOrder(result, attempt.token)
     placed.value = { order: result, token: attempt.token }
     const next = orderHref(result.number, result.shopId)
     // For browsers that reject sessionStorage, keep the authorized receipt on this page.

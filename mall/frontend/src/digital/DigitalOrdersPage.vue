@@ -3,8 +3,10 @@ import { computed, onMounted, onUnmounted, shallowRef, watch } from 'vue'
 import { formatPrice } from '../format-price'
 import CustomerHeader from '../order-design/CustomerHeader.vue'
 import DigitalOrderView from './DigitalOrderView.vue'
-import { customerOrders, DigitalRequestError, message, orderHref, rememberedToken, rememberToken,
+import { customerOrders, DigitalRequestError, message, orderHref,
   statusLabels, type BuyerOrder } from './api'
+import { clearGuestSession, clearRecentGuestOrders, rememberedToken, rememberRecentOrder,
+  recentGuestOrders, recentGuestOrdersKey } from './guest-orders'
 import './digital.css'
 
 const hash = shallowRef(window.location.hash)
@@ -14,7 +16,9 @@ watch(mine, value => { document.title = value ? '我的数字订单 · 星河商
 const number = shallowRef('')
 const token = shallowRef('')
 const selected = shallowRef<{ number: string; token?: string }>()
+const recent = shallowRef(recentGuestOrders())
 const orders = shallowRef<BuyerOrder[]>([])
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short' })
 const loading = shallowRef(false)
 const error = shallowRef('')
 const mustLogin = shallowRef(false)
@@ -23,17 +27,39 @@ const storeHref = computed(() => {
   return shop ? '/live.html#shop/' + encodeURIComponent(shop) : '/live.html#shop'
 })
 const sync = () => { hash.value = window.location.hash }
-onMounted(() => window.addEventListener('hashchange', sync))
-onUnmounted(() => window.removeEventListener('hashchange', sync))
+function resetSelection() {
+  selected.value = undefined
+  number.value = token.value = ''
+  if (publicOrder.value) window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  sync()
+}
+
+function storageChanged(event: StorageEvent) {
+  if (event.key !== recentGuestOrdersKey && event.key !== null) return
+  if (!event.newValue) {
+    clearGuestSession()
+    if (selected.value?.token) resetSelection()
+  }
+  recent.value = recentGuestOrders()
+}
+
+onMounted(() => {
+  window.addEventListener('hashchange', sync)
+  window.addEventListener('storage', storageChanged)
+})
+onUnmounted(() => {
+  window.removeEventListener('hashchange', sync)
+  window.removeEventListener('storage', storageChanged)
+})
 
 watch(publicOrder, value => {
   if (!value) { selected.value = undefined; return }
   try {
-    number.value = decodeURIComponent(value)
-    token.value = rememberedToken(number.value) ?? ''
-    if (selected.value?.number !== number.value || !selected.value.token) {
-      selected.value = { number: number.value, token: token.value || undefined }
-    }
+    const orderNumber = decodeURIComponent(value)
+    number.value = orderNumber
+    if (selected.value?.number === orderNumber && selected.value.token) return
+    token.value = rememberedToken(orderNumber) ?? ''
+    selected.value = { number: orderNumber, token: token.value || undefined }
   } catch { selected.value = undefined }
 }, { immediate: true })
 
@@ -56,10 +82,20 @@ function lookup() {
   const queryNumber = number.value.trim()
   const queryToken = token.value.trim()
   if (!queryNumber || !queryToken) return
-  rememberToken(queryNumber, queryToken)
   selected.value = { number: queryNumber, token: queryToken }
   const target = '#order/' + encodeURIComponent(queryNumber)
   if (target !== hash.value) window.location.hash = target
+}
+function rememberAuthorizedOrder(order: BuyerOrder) {
+  if (selected.value?.number !== order.number || !selected.value.token) return
+  rememberRecentOrder(order, selected.value.token)
+  recent.value = recentGuestOrders()
+}
+
+function forgetOrders() {
+  clearRecentGuestOrders()
+  recent.value = []
+  resetSelection()
 }
 </script>
 
@@ -89,8 +125,22 @@ function lookup() {
       </section>
     </template>
     <template v-else>
-      <DigitalOrderView v-if="selected" :key="selected.number + ':' + Boolean(selected.token)"
-        :order-number="selected.number" :query-token="selected.token" />
+      <section v-if="recent.length" class="digital-panel" aria-labelledby="recent-orders">
+        <div class="digital-section-heading">
+          <h2 id="recent-orders">此浏览器最近订单</h2>
+          <button type="button" class="button secondary" @click="forgetOrders">清除此浏览器记录</button>
+        </div>
+        <ul class="digital-list">
+          <li v-for="item in recent" :key="item.number">
+            <a :href="orderHref(item.number, item.shopId)">
+              <strong>{{ item.itemName }} · {{ item.variantName }}</strong>
+              <span>{{ formatPrice(item.totalCents) }} · {{ dateFormat.format(new Date(item.createdAt)) }}</span>
+            </a>
+          </li>
+        </ul>
+      </section>
+      <DigitalOrderView v-if="selected" :key="selected.number"
+        :order-number="selected.number" :query-token="selected.token" @loaded="rememberAuthorizedOrder" />
       <details v-if="selected" class="digital-panel digital-query-more">
         <summary>使用游客查询凭证查单</summary>
         <form class="digital-fields" @submit.prevent="lookup">
@@ -100,7 +150,7 @@ function lookup() {
         </form>
       </details>
       <form v-else class="digital-panel digital-fields" @submit.prevent="lookup">
-        <h1>查询订单</h1>
+        <h1>使用订单号和查询凭证查单</h1>
         <label>订单号 <input v-model="number" required maxlength="36" autocomplete="off" /></label>
         <label>查询凭证 <input v-model="token" required maxlength="43" autocomplete="off" /></label>
         <button type="submit" class="button primary">查询订单</button>

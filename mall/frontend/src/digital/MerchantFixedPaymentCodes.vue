@@ -10,6 +10,8 @@ interface Code {
   enabled: boolean; revoked: boolean; verifiedAt: string | null; verifiedBy: string | null; imageOk: boolean; checkedAt: string | null
 }
 const codes = shallowRef<Code[]>([])
+const currentCodes = computed(() => codes.value.filter(code => !code.revoked))
+const revokedCodes = computed(() => codes.value.filter(code => code.revoked))
 const products = shallowRef<CardProduct[]>([])
 const variants = shallowRef<NonNullable<CardProduct['variants']>>([])
 const preview = shallowRef<{ code: Code; url: string }>()
@@ -139,12 +141,12 @@ onMounted(() => run(async () => {
         <button type="button" class="button secondary" @click="preview = undefined">收起</button>
       </div>
     </div>
-    <div v-for="code in codes" :key="code.id" class="digital-operation">
+    <div v-for="code in currentCodes" :key="code.id" class="digital-operation">
       <h3>{{ code.label }} · {{ channelNames[code.channel] }} {{ formatPrice(code.amountCents) }}</h3>
       <p>
         {{ code.productId ? productNames.get(code.productId) || '已移除商品' : '全店同金额' }}
         {{ code.variantId ? ' · 指定规格' : '' }} ·
-        {{ code.revoked ? '已紧急撤销' : code.enabled ? '已启用' : code.verifiedAt ? '已停用' : '待启用' }}
+        {{ code.enabled ? '已启用' : code.verifiedAt ? '已停用' : '待启用' }}
         · {{ code.imageOk ? '图片可识别' : '图片检查尚未通过' }}
       </p>
       <p v-if="code.checkedAt">最近自动检查 {{ new Date(code.checkedAt).toLocaleString() }}</p>
@@ -156,5 +158,12 @@ onMounted(() => run(async () => {
         <button v-if="!code.revoked" type="button" class="button secondary" :disabled="busy" @click="deactivate(code, true)">紧急撤销</button>
       </div>
     </div>
+    <details v-if="revokedCodes.length" class="digital-operation">
+      <summary>查看已撤销的历史收款码（{{ revokedCodes.length }} 张）</summary>
+      <div v-for="code in revokedCodes" :key="code.id" class="digital-operation">
+        <h3>{{ code.label }} · {{ channelNames[code.channel] }} {{ formatPrice(code.amountCents) }}</h3>
+        <button type="button" class="button secondary" :disabled="busy" @click="show(code)">预览</button>
+      </div>
+    </details>
   </section>
 </template>

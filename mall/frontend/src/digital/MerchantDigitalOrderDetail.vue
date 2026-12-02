@@ -2,6 +2,7 @@
 import { computed, onMounted, shallowRef } from 'vue'
 import { formatPrice } from '../format-price'
 import ReceiptImageInput from './ReceiptImageInput.vue'
+import MerchantRefundOrder from './MerchantRefundOrder.vue'
 import type { MerchantSession } from '../product-api'
 import { channelNames, merchant, message, modeNames, paymentIssueNames, statusLabels, type DeliveryMode, type MerchantOrder, type PaymentReceipt, type PaymentReview, type ReceiptCandidate } from './api'
 
@@ -32,8 +33,14 @@ const refundCandidates = computed(() => payment.value?.receipts.filter(item => i
 const orderPath = computed(() => 'digital-orders/' + encodeURIComponent(props.number))
 const needReceipt = computed(() => Boolean(order.value?.paymentQrLabel) && order.value?.status === 'paid_pending_confirm')
 const canRecordAdditional = computed(() => Boolean(payment.value?.attempts.length && (
-  order.value?.status === 'cancelled' || order.value?.confirmedPaidAt
+  order.value?.status === 'cancelled' || (order.value?.confirmedPaidAt && order.value.status !== 'refund_pending')
 )))
+const canStartRefund = computed(() => {
+  const row = order.value
+  return row?.status === 'paid_pending_confirm'
+    || (row?.status === 'fulfill_failed' && (!row.upstreamRequestNo || ['rejected', 'not_charged', 'refunded'].includes(row.upstreamStatus ?? '')))
+    || (row?.status === 'delivering' && row.deliveryMode === 'manual')
+})
 const canConfirm = computed(() => order.value?.status === 'paid_pending_confirm' || order.value?.status === 'fulfill_failed')
 const recharge = computed(() => order.value?.deliveryKind === 'direct_recharge')
 const availableModes = computed<DeliveryMode[]>(() => [
@@ -138,9 +145,22 @@ async function action(name: string, payload?: unknown, digitalPath = false) {
       proofRevision.value++
     }
     await loadPayment()
+    if (needReceipt.value && !received.value) received.value = (order.value.totalCents / 100).toFixed(2)
     emit('changed')
   } catch (cause) { error.value = message(cause) }
   finally { busy.value = false }
+}
+
+function startRefund() {
+  if (!window.confirm(order.value?.status === 'delivering'
+    ? '确认手动履约尚未完成，或实际充值已撤销。开始退款并暂停发货？'
+    : '开始退款后会暂停发货。继续吗？')) return
+  void action('start-refund', { manualDeliveryClear: order.value?.status === 'delivering' }, true)
+}
+
+function resumeRefund() {
+  if (!window.confirm('请确认尚未发起退款，或收款渠道已明确退款失败。恢复原处理流程？')) return
+  void action('resume-after-refund', { noRefund: true }, true)
 }
 
 function cancel() {
@@ -167,6 +187,7 @@ onMounted(load)
         <dt>订单号</dt><dd>{{ order.number }}</dd>
         <dt>商品</dt><dd>{{ order.itemName }} · {{ order.variantName }} × {{ order.quantity }}</dd>
         <dt>状态</dt><dd>{{ order.status === 'delivered' && recharge ? '已充值' : statusLabels[order.status] }}</dd>
+        <template v-if="order.cancelReason"><dt>关单说明</dt><dd>{{ order.cancelReason }}</dd></template>
         <dt>买家</dt><dd>{{ order.buyerPhone }}</dd>
         <dt>收款</dt><dd>{{ channelNames[order.paymentChannel] }} {{ formatPrice(order.totalCents) }}</dd>
         <template v-if="order.paymentQrLabel"><dt>当前收款码</dt><dd>{{ order.paymentQrLabel }}</dd></template>
@@ -213,28 +234,6 @@ onMounted(load)
           </li>
         </ul>
       </div>
-      <form v-if="canRecordAdditional" class="digital-fields digital-operation"
-        @submit.prevent="paymentUpdate('late-payment')">
-        <h3>{{ order.status === 'cancelled' ? '登记关单后到账' : '登记重复付款' }}</h3>
-        <ReceiptImageInput :key="proofRevision" :session="session" :order-path="orderPath" :disabled="busy"
-          @image="proofImage = $event" @recognized="applyRecognition" @pending="proofPending = $event" />
-        <label>实际收款码 <select v-model="qrId" required>
-          <option v-for="attempt in payment?.attempts" :key="attempt.id" :value="attempt.id">{{ attempt.label }}</option>
-        </select></label>
-        <label>到账时间（北京时间，含秒） <input v-model="receivedAt" type="datetime-local" step="1" required /></label>
-        <label>脱敏付款人（选填） <input v-model.trim="payerLabel" maxlength="40" placeholder="例如 **涛" /></label>
-        <label>实收金额（元） <input v-model="received" type="number" min="0.01" step="0.01" required /></label>
-        <button class="button secondary" type="submit" :disabled="busy || proofPending">登记额外到账</button>
-      </form>
-      <form v-if="refundCandidates.length" class="digital-fields digital-operation"
-        @submit.prevent="paymentUpdate('late-refund')">
-        <label>已在支付宝退款的到账记录 <select v-model="refundKey" required>
-          <option v-for="receipt in refundCandidates" :key="receipt.receiptKey"
-            :value="receipt.receiptKey">{{ receiptLabel(receipt) }}</option>
-        </select></label>
-        <label>退款备注（选填） <input v-model.trim="refundReference" maxlength="80" /></label>
-        <button class="button secondary" type="submit" :disabled="busy">记录退款结果</button>
-      </form>
       <form v-if="canConfirm" class="digital-fields digital-operation"
         @submit.prevent="action('confirm-and-deliver', { mode: selectedMode, manualSecret: secret, manualNote: deliveryNote, payment: needReceipt ? receiptInput() : undefined })">
         <template v-if="needReceipt">
@@ -275,6 +274,36 @@ onMounted(load)
         <label>充值核验备注 <textarea v-model="verification" rows="3" required maxlength="2000" /></label>
         <label>买家可见说明 <textarea v-model="deliveryNote" rows="2" maxlength="4000" /></label>
         <button type="submit" class="button primary" :disabled="busy">标记直充完成</button>
+      </form>
+      <div v-if="canStartRefund" class="digital-actions digital-operation">
+        <button type="button" class="button secondary" :disabled="busy" @click="startRefund">开始协商退款</button>
+      </div>
+      <MerchantRefundOrder v-if="order.status === 'refund_pending' && payment" :key="order.number"
+        :session="session" :order="order" :payment="payment" :busy="busy"
+        @finish="action('refund-and-cancel', $event, true)" @resume="resumeRefund" />
+      <details v-if="canRecordAdditional" class="digital-operation">
+        <summary>{{ order.status === 'cancelled' ? '登记关单后到账（迟付）' : '登记重复付款' }}</summary>
+        <form class="digital-fields"
+          @submit.prevent="paymentUpdate('late-payment')">
+          <ReceiptImageInput :key="proofRevision" :session="session" :order-path="orderPath" :disabled="busy"
+            @image="proofImage = $event" @recognized="applyRecognition" @pending="proofPending = $event" />
+          <label>实际收款码 <select v-model="qrId" required>
+            <option v-for="attempt in payment?.attempts" :key="attempt.id" :value="attempt.id">{{ attempt.label }}</option>
+          </select></label>
+          <label>到账时间（北京时间，含秒） <input v-model="receivedAt" type="datetime-local" step="1" required /></label>
+          <label>脱敏付款人（选填） <input v-model.trim="payerLabel" maxlength="40" placeholder="例如 **涛" /></label>
+          <label>实收金额（元） <input v-model="received" type="number" min="0.01" step="0.01" required /></label>
+          <button class="button secondary" type="submit" :disabled="busy || proofPending">登记额外到账</button>
+        </form>
+      </details>
+      <form v-if="refundCandidates.length" class="digital-fields digital-operation"
+        @submit.prevent="paymentUpdate('late-refund')">
+        <label>已在原付款渠道退款的到账记录 <select v-model="refundKey" required>
+          <option v-for="receipt in refundCandidates" :key="receipt.receiptKey"
+            :value="receipt.receiptKey">{{ receiptLabel(receipt) }}</option>
+        </select></label>
+        <label>退款备注（选填） <input v-model.trim="refundReference" maxlength="80" /></label>
+        <button class="button secondary" type="submit" :disabled="busy">记录退款结果</button>
       </form>
     </template>
   </section>

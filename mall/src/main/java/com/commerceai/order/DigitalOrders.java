@@ -5,12 +5,14 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
@@ -27,16 +29,21 @@ class DigitalOrders {
     private static final java.time.format.DateTimeFormatter PAYMENT_TIME = java.time.format.DateTimeFormatter
             .ofPattern("yyyy-MM-dd HH:mm:ss").withZone(PaymentReceipts.RECEIPT_ZONE);
 
+    private static final Set<String> VIEWED_STATUSES =
+            Set.of("paid_pending_confirm", "fulfilling", "reconcile_required", "delivering", "fulfill_failed", "refund_pending");
+    private static final Set<String> RESOLVED_PURCHASE_STATES = Set.of("rejected", "not_charged", "refunded");
+
     private final DigitalOrderStore store;
     private final JdbcTemplate jdbc;
     private final DigitalShopSettings settings;
     private final CartService cart;
     private final FixedPaymentQr paymentQr;
+    private final PaymentReceipts receipts;
     private final JsonMapper json;
     private final ApplicationEventPublisher events;
 
     DigitalOrders(DigitalOrderStore store, JdbcTemplate jdbc, DigitalShopSettings settings, CartService cart, JsonMapper json,
-                  ApplicationEventPublisher events, FixedPaymentQr paymentQr) {
+                  ApplicationEventPublisher events, FixedPaymentQr paymentQr, PaymentReceipts receipts) {
         this.store = store;
         this.jdbc = jdbc;
         this.settings = settings;
@@ -44,6 +51,7 @@ class DigitalOrders {
         this.json = json;
         this.events = events;
         this.paymentQr = paymentQr;
+        this.receipts = receipts;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -198,8 +206,16 @@ class DigitalOrders {
     }
 
     MerchantView merchantOrder(String shop, String number) {
-        return merchantView(store.orders("AND o.shop_id = ? AND o.number = ?", shop, number).stream()
-                .findFirst().orElseThrow(DigitalOrders::notFound), true);
+        var order = receipts.findOrder(shop, number);
+        if (order.merchantViewedAt() == null && VIEWED_STATUSES.contains(order.status())) {
+            jdbc.update("""
+                    UPDATE mall_order SET merchant_viewed_at = CURRENT_TIMESTAMP(6)
+                    WHERE shop_id = ? AND number = ? AND order_type = 'digital'
+                      AND merchant_viewed_at IS NULL AND status = ?
+                    """, shop, number, order.status());
+            order = receipts.findOrder(shop, number);
+        }
+        return merchantView(order, true);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -208,14 +224,57 @@ class DigitalOrders {
         if ("cancelled".equals(order.status())) return merchantView(order, true);
         if (!"unpaid".equals(order.status()) && !"paid_pending_confirm".equals(order.status()))
             throw conflict("当前订单已确认收款，请先核实履约及退款情况");
-        store.cancel(order);
+        store.cancel(order, "merchant_cancelled", null);
+        return merchantView(store.lock(shop, number), true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    MerchantView beginRefund(String shop, String number, BeginRefund input) {
+        var order = store.lock(shop, number);
+        if ("refund_pending".equals(order.status())) return merchantView(order, true);
+        boolean manual = "delivering".equals(order.status()) && "manual".equals(order.mode());
+        boolean failed = "fulfill_failed".equals(order.status()) &&
+                (order.requestNo() == null || (order.upstreamStatus() != null && RESOLVED_PURCHASE_STATES.contains(order.upstreamStatus())));
+        if ("delivered".equals(order.status())) throw conflict("订单已交付，请按售后处理");
+        if (!"paid_pending_confirm".equals(order.status()) && !failed && !manual)
+            throw conflict("当前订单无法启动退款，请先核对上游采购结果");
+        if (manual && !Boolean.TRUE.equals(input.manualDeliveryClear()))
+            throw bad("请确认尚未完成手动履约，或已撤销实际充值");
+        jdbc.update("""
+                UPDATE mall_order SET refund_previous_status = ?, status = 'refund_pending', upstream_next_check_at = NULL
+                WHERE shop_id = ? AND number = ?
+                """, order.status(), shop, number);
+        return merchantView(store.lock(shop, number), true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    MerchantView resumeAfterRefund(String shop, String number, ResumeRefund input) {
+        var order = store.lock(shop, number);
+        if (!"refund_pending".equals(order.status())) throw conflict("订单当前不在退款处理中");
+        if (!Boolean.TRUE.equals(input.noRefund())) throw bad("请确认未发起退款，或渠道已明确退款失败");
+        jdbc.update("""
+                UPDATE mall_order SET status = ?, refund_previous_status = NULL WHERE shop_id = ? AND number = ?
+                """, order.refundPreviousStatus(), shop, number);
+        return merchantView(store.lock(shop, number), true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    MerchantView closeRefund(String shop, String number, CloseRefund input, String operator) {
+        var order = store.lock(shop, number);
+        if ("cancelled".equals(order.status()) && "refunded".equals(order.closeKind())) return merchantView(order, true);
+        if (!"refund_pending".equals(order.status())) throw conflict("请先启动退款并停止发货");
+        if (!input.refunded()) throw bad("请先在收款渠道核对退款已成功");
+        String reason = DigitalShopSettings.text(input.reason(), 500, "关单说明");
+        if (reason.isBlank()) throw bad("请填写给买家的关单说明");
+        receipts.confirmOrderRefund(order, input.payment(), input.refundCents(), input.refundedAt(), input.refundReference(), operator);
+        store.cancel(order, "refunded", reason);
         return merchantView(store.lock(shop, number), true);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     void expire(String shop, String number) {
         var order = store.lock(shop, number);
-        if ("unpaid".equals(order.status())) store.cancel(order);
+        if ("unpaid".equals(order.status())) store.cancel(order, "expired", null);
     }
 
     private BuyerView buyerView(DigitalOrderStore.Row order) {
@@ -245,7 +304,8 @@ class DigitalOrders {
                 order.quantity(), order.totalCents(), order.status(), order.channel(), order.kind(), qr, notice, contact,
                 delivered && "card_secret".equals(order.kind()) ? order.secret() : null, delivered ? order.note() : null,
                 detail ? order.snapshot().usageGuide() : null, recipient, order.createdAt(), order.markedAt(),
-                order.confirmedAt(), order.deliveredAt(), detail ? order.paymentQrId() : null, debitReported, paymentDeadline(order));
+                order.confirmedAt(), order.deliveredAt(), detail ? order.paymentQrId() : null, debitReported, paymentDeadline(order),
+                order.merchantViewedAt(), order.closedAt(), order.closeKind(), detail ? order.cancelReason() : null);
     }
 
     static MerchantView merchantView(DigitalOrderStore.Row order, boolean detail) {
@@ -254,7 +314,8 @@ class DigitalOrders {
                 detail ? order.inputs() : Map.of(), detail ? order.secret() : null, detail ? order.note() : null,
                 order.createdAt(), order.markedAt(), order.confirmedAt(), order.deliveredAt(), order.verifiedBy(),
                 detail ? order.verificationNote() : null, order.requestNo(), order.tradeNo(), order.cost(), order.upstreamStatus(),
-                order.upstreamError(), order.resolvedBy(), detail ? order.resolutionNote() : null, order.paymentQrLabel());
+                order.upstreamError(), order.resolvedBy(), detail ? order.resolutionNote() : null, order.paymentQrLabel(),
+                order.closedAt(), order.closeKind(), detail ? order.cancelReason() : null, detail ? order.refundPreviousStatus() : null);
     }
 
     private static void authorize(DigitalOrderStore.Row order, String customer, String token) {
@@ -314,17 +375,24 @@ class DigitalOrders {
     record SwitchPayment(String qrId, boolean noDebit) {}
     record PaymentIssue(String qrId, String reason) {}
 
+    record BeginRefund(Boolean manualDeliveryClear) {}
+    record ResumeRefund(Boolean noRefund) {}
+    record CloseRefund(String reason, boolean refunded, long refundCents, LocalDateTime refundedAt,
+                       String refundReference, PaymentReceipts.Evidence payment) {}
+
     record BuyerView(String number, String shopId, String shopName, String productId, String itemName, String variantName,
                      int quantity, long totalCents, String status, String paymentChannel, String deliveryKind, String qrUrl,
                      String paymentNotice, String contactWechat, String deliverySecret, String deliveryNote, String usageGuide,
-                     String maskedRecipient, Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt, String paymentQrId, boolean paymentReviewRequired, Instant paymentExpiresAt) {}
+                     String maskedRecipient, Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt, String paymentQrId, boolean paymentReviewRequired, Instant paymentExpiresAt,
+                     Instant merchantViewedAt, Instant closedAt, String closeKind, String cancelReason) {}
 
     record MerchantView(String number, String shopId, String productId, String itemName, String variantName,
                         int quantity, long totalCents, String status, String paymentChannel, String buyerPhone, String deliveryMode,
                         String deliveryKind, Map<String, String> buyerInputs, String deliverySecret, String deliveryNote,
                         Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt,
                         String verifiedBy, String verificationNote, String upstreamRequestNo, String upstreamTradeNo,
-                        Long upstreamCostCents, String upstreamStatus, String upstreamError, String resolvedBy, String resolutionNote, String paymentQrLabel) {}
+                        Long upstreamCostCents, String upstreamStatus, String upstreamError, String resolvedBy, String resolutionNote, String paymentQrLabel,
+                        Instant closedAt, String closeKind, String cancelReason, String refundPreviousStatus) {}
 
     private record CatalogProduct(String name, int stock, String usageGuide) {}
     private record CatalogVariant(String name, int stock, int price, String mode, String kind, String code, String race,

@@ -1,12 +1,9 @@
 package com.commerceai.order;
 
 import com.commerceai.product.DigitalProductFields;
-import com.commerceai.product.PublicCatalogChanged;
 import com.commerceai.upstream.AiviphaoClient;
-import java.util.HashSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -20,17 +17,17 @@ class UpstreamScheduler {
     private final AiviphaoClient upstream;
     private final DigitalShopSettings settings;
     private final MerchantNotifyService notify;
-    private final ApplicationEventPublisher events;
+    private final DigitalOrderStore store;
 
     UpstreamScheduler(JdbcTemplate jdbc, DigitalOrders orders, DigitalFulfillment fulfillment, AiviphaoClient upstream,
-                      DigitalShopSettings settings, MerchantNotifyService notify, ApplicationEventPublisher events) {
+                      DigitalShopSettings settings, MerchantNotifyService notify, DigitalOrderStore store) {
         this.jdbc = jdbc;
         this.orders = orders;
         this.fulfillment = fulfillment;
         this.upstream = upstream;
         this.settings = settings;
         this.notify = notify;
-        this.events = events;
+        this.store = store;
     }
 
     @Scheduled(fixedDelay = 30_000, initialDelay = 15_000)
@@ -110,7 +107,6 @@ class UpstreamScheduler {
                 row.getString(4), row.getString(5)), shop);
         int synced = 0;
         int failed = 0;
-        var touchedProducts = new HashSet<String>();
         for (var variant : variants) {
             try {
                 var data = upstream.inventory(variant.code(), variant.race(), DigitalProductFields.sku(variant.skuJson()));
@@ -119,26 +115,13 @@ class UpstreamScheduler {
                     failed++;
                     continue;
                 }
-                int stock = Math.clamp(count, 0, 999_999);
-                jdbc.update("UPDATE product_variant SET stock = ? WHERE product_id = ? AND id = ?",
-                        stock, variant.productId(), variant.variantId());
-                touchedProducts.add(variant.productId());
-                synced++;
+                if (store.syncUpstreamStock(shop, variant.productId(), variant.variantId(), variant.code(),
+                        variant.race(), variant.skuJson(), Math.clamp(count, 0, 999_999))) synced++;
+                else failed++;
             } catch (RuntimeException error) {
                 failed++;
                 LOG.warn("Upstream stock sync failed for variant {}: {}", variant.variantId(), error.getMessage());
             }
-        }
-        if (!touchedProducts.isEmpty()) {
-            for (String productId : touchedProducts) {
-                jdbc.update("""
-                        UPDATE product p
-                        SET p.stock = (SELECT COALESCE(SUM(v.stock), 0) FROM product_variant v WHERE v.product_id = p.id),
-                            p.updated_at = GREATEST(CURRENT_TIMESTAMP(6), TIMESTAMPADD(MICROSECOND, 1, p.updated_at))
-                        WHERE p.tenant_id = ? AND p.id = ?
-                        """, shop, productId);
-            }
-            events.publishEvent(new PublicCatalogChanged(shop));
         }
         return new SyncResult(synced, failed);
     }

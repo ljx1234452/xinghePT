@@ -9,6 +9,8 @@ import java.util.Map;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -60,7 +62,9 @@ class DigitalOrderStore {
                 row.getObject("upstream_cost_cents", Long.class), row.getString("upstream_status"),
                 row.getString("upstream_error"), instant(row, "upstream_next_check_at"), row.getString("upstream_resolved_by"),
                 instant(row, "upstream_resolved_at"), row.getString("upstream_resolution_note"),
-                row.getString("payment_qr_id"), row.getString("payment_qr_label"), row.getString("legacy_qr_url"));
+                row.getString("payment_qr_id"), row.getString("payment_qr_label"), row.getString("legacy_qr_url"),
+                instant(row, "merchant_viewed_at"), instant(row, "closed_at"), row.getString("close_kind"),
+                row.getString("cancel_reason"), row.getString("refund_previous_status"));
     }
 
     private static Instant instant(ResultSet row, String column) throws SQLException {
@@ -78,21 +82,67 @@ class DigitalOrderStore {
         events.publishEvent(new PublicCatalogChanged(shop));
     }
 
-    void cancel(Row order) {
-        jdbc.update("UPDATE mall_order SET status = 'cancelled', closed_at = CURRENT_TIMESTAMP(6) WHERE number = ?", order.number());
-        jdbc.queryForList("SELECT id FROM product WHERE tenant_id = ? AND id = ? FOR UPDATE", order.shop(), order.product());
-        // The SKU may have been removed from the catalog after the order was placed.
-        int restored = jdbc.update("UPDATE product_variant SET stock = stock + ? WHERE product_id = ? AND id = ?",
-                order.quantity(), order.product(), order.variant());
-        if (restored == 1) {
-            jdbc.update("""
-                    UPDATE product SET stock = stock + ?,
-                        updated_at = GREATEST(CURRENT_TIMESTAMP(6), TIMESTAMPADD(MICROSECOND, 1, updated_at))
-                    WHERE tenant_id = ? AND id = ?
-                    """, order.quantity(), order.shop(), order.product());
-            events.publishEvent(new PublicCatalogChanged(order.shop()));
+    void cancel(Row order, String kind, String reason) {
+        jdbc.update("""
+                UPDATE mall_order SET status = 'cancelled', closed_at = CURRENT_TIMESTAMP(6), close_kind = ?,
+                    cancel_reason = ?, upstream_next_check_at = NULL, refund_previous_status = NULL
+                WHERE number = ?
+                """, kind, reason, order.number());
+        if (!lockProduct(order.shop(), order.product())) return;
+        var variants = jdbc.query("""
+                SELECT upstream_stock_snapshot FROM product_variant WHERE product_id = ? AND id = ?
+                """, (row, index) -> new StockSnapshot(row.getObject(1, Integer.class)), order.product(), order.variant());
+        if (variants.isEmpty()) return;
+        Integer snapshot = variants.getFirst().upstreamCount();
+        if (snapshot == null) {
+            jdbc.update("UPDATE product_variant SET stock = stock + ? WHERE product_id = ? AND id = ?",
+                    order.quantity(), order.product(), order.variant());
+        } else {
+            int available = Math.max(0, snapshot - reservedUnits(order.shop(), order.product(), order.variant()));
+            jdbc.update("UPDATE product_variant SET stock = LEAST(stock + ?, ?) WHERE product_id = ? AND id = ?",
+                    order.quantity(), available, order.product(), order.variant());
         }
+        updateProductStock(order.shop(), order.product());
     }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    boolean syncUpstreamStock(String shop, String product, String variant, String code, String race, String sku, int count) {
+        if (!lockProduct(shop, product)) return false;
+        int available = Math.max(0, count - reservedUnits(shop, product, variant));
+        int updated = jdbc.update("""
+                UPDATE product_variant SET stock = ?, upstream_stock_snapshot = ?
+                WHERE product_id = ? AND id = ? AND delivery_mode = 'upstream_api'
+                  AND upstream_code = ? AND upstream_race <=> ? AND upstream_sku_json <=> ?
+                """, available, count, product, variant, code, race, sku);
+        if (updated == 0) return false;
+        updateProductStock(shop, product);
+        return true;
+    }
+
+    private int reservedUnits(String shop, String product, String variant) {
+        return jdbc.queryForObject("""
+                SELECT COALESCE(SUM(i.quantity), 0)
+                FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
+                WHERE o.shop_id = ? AND o.order_type = 'digital' AND i.product_id = ? AND i.variant_id = ?
+                  AND (o.status IN ('unpaid', 'paid_pending_confirm', 'fulfill_failed', 'refund_pending', 'fulfilling', 'reconcile_required')
+                    OR (o.status = 'delivering' AND (o.delivery_mode <> 'upstream_api' OR o.upstream_trade_no IS NULL)))
+                """, Integer.class, shop, product, variant);
+    }
+
+    private boolean lockProduct(String shop, String product) {
+        return !jdbc.queryForList("SELECT id FROM product WHERE tenant_id = ? AND id = ? FOR UPDATE", shop, product).isEmpty();
+    }
+
+    private void updateProductStock(String shop, String product) {
+        jdbc.update("""
+                UPDATE product p SET p.stock = (SELECT COALESCE(SUM(v.stock), 0) FROM product_variant v WHERE v.product_id = p.id),
+                    p.updated_at = GREATEST(CURRENT_TIMESTAMP(6), TIMESTAMPADD(MICROSECOND, 1, p.updated_at))
+                WHERE p.tenant_id = ? AND p.id = ?
+                """, shop, product);
+        events.publishEvent(new PublicCatalogChanged(shop));
+    }
+
+    private record StockSnapshot(Integer upstreamCount) {}
 
     record Snapshot(String usageGuide, String upstreamCode, String upstreamRace, Map<String, String> sku,
                     List<com.commerceai.product.DigitalProductFields.BuyerField> fields) {}
@@ -103,5 +153,6 @@ class DigitalOrderStore {
                String secret, String note, Instant createdAt, Instant markedAt, Instant confirmedAt, Instant deliveredAt,
                String verifiedBy, String verificationNote, String upstreamAccount, String requestNo, String tradeNo,
                Long cost, String upstreamStatus, String upstreamError, Instant nextCheckAt, String resolvedBy,
-               Instant resolvedAt, String resolutionNote, String paymentQrId, String paymentQrLabel, String legacyQrUrl) {}
+               Instant resolvedAt, String resolutionNote, String paymentQrId, String paymentQrLabel, String legacyQrUrl,
+               Instant merchantViewedAt, Instant closedAt, String closeKind, String cancelReason, String refundPreviousStatus) {}
 }
