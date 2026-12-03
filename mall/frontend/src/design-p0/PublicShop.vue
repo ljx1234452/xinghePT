@@ -125,6 +125,7 @@ async function clearFilters() {
                 <span class="badge" :class="{ 'badge-in-stock': product.stock > 0 }">
                   {{ product.stock > 0 ? '有货' : '暂时缺货' }}
                 </span>
+                <span v-if="product.stock <= 0" class="badge badge-restock">24小时内补货</span>
                 <template v-if="product.productType === 'digital'">
                   <span v-if="product.deliveryMode === 'manual'" class="badge badge-manual">人工发货</span>
                   <span v-else-if="(!product.deliveryMode || product.deliveryMode === 'upstream_api' || product.deliveryMode === 'local_pool') && !formatWarrantyBadge(product.warrantyTag).includes('自动发货')"
@@ -394,6 +395,7 @@ async function clearFilters() {
 }
 .badge-price { background: #fff4ed; color: #ac390c; font-weight: 750; font-variant-numeric: tabular-nums; }
 .badge-in-stock { background: #ecfdf5; color: #166534; }
+.badge-restock { background: #eff6ff; color: #1d4ed8; }
 .badge-automatic { background: #eefbf3; color: #166534; }
 .badge-manual { background: #eff6ff; color: #1d4ed8; }
 .badge-warranty { background: #fefce8; color: #854d0e; }

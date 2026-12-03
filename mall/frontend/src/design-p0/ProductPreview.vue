@@ -72,7 +72,7 @@ const imageAlt = computed(() => [
   '商品图片',
 ].filter(Boolean).join(' '))
 const stockLabel = computed(() => {
-  if (activeStock.value === 0) return '暂时缺货'
+  if (activeStock.value === 0) return '暂时缺货 · 24小时内补货'
   return merchant ? `有货 · 库存 ${activeStock.value.toLocaleString('zh-CN')} 件` : '有货'
 })
 const description = computed(() => product.description.trim())
