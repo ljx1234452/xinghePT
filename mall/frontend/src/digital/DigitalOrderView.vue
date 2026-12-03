@@ -5,10 +5,12 @@ import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
 import { buyerOrder, channelNames, markPaid, message, paymentAction, paymentIssueNames, statusLabels, type BuyerOrder, type PaymentIssue } from './api'
 import OrderProgress from './OrderProgress.vue'
+import { useNightReviewTime } from './platform-notice'
 import './digital.css'
 
 const props = defineProps<{ orderNumber: string; queryToken?: string; initial?: BuyerOrder }>()
 const emit = defineEmits<{ loaded: [order: BuyerOrder] }>()
+const night = useNightReviewTime()
 const order = shallowRef<BuyerOrder>()
 const lastRefresh = shallowRef<Date>()
 const refreshFailed = shallowRef(false)
@@ -174,6 +176,8 @@ async function copy(value: string) {
         <div><p class="digital-muted">{{ order.shopName }}</p><h1 id="receipt-heading">{{ status }}</h1></div>
         <strong class="digital-price">{{ formatPrice(order.totalCents) }}</strong>
       </header>
+      <p v-if="night && !paymentBlocked && ((order.status === 'unpaid' && !timedOut) || order.status === 'paid_pending_confirm')"
+        class="night-review-note">夜间人工核款预计于北京时间当日 09:00 起陆续处理。{{ order.status === 'unpaid' ? '请在倒计时内付款。' : '已提交付款信息，请勿重复付款。' }}</p>
       <p class="digital-line-title">{{ order.itemName }} · {{ order.variantName }} × {{ order.quantity }}</p>
       <div class="digital-receipt-number">
         <label>订单号 <input :value="order.number" readonly @focus="($event.target as HTMLInputElement).select()" /></label>

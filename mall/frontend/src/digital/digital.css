@@ -76,3 +76,16 @@
   .digital-receipt-number { grid-template-columns: 1fr; }
   .digital-page { width: calc(100% - 1.25rem); }
 }
+
+.buyer-notice-dialog {
+  box-sizing: border-box; width: min(30rem, calc(100% - 2rem));
+  max-height: calc(100% - 2rem); max-height: calc(100dvh - 2rem);
+  margin: auto; padding: 0; overflow: auto; overscroll-behavior: contain;
+  border: 1px solid #d6e2f3; border-radius: 16px; background: white; color: #142540;
+}
+.buyer-notice-dialog::backdrop { background: #10223880; }
+.buyer-notice-body { padding: clamp(16px, 4vw, 24px); line-height: 1.55; }
+.buyer-notice-body h2 { margin: 0 0 .8rem; font-size: 1.25rem; }
+.buyer-notice-body .digital-actions { margin-top: 1rem; }
+.night-review-note { margin: .65rem 0; padding: .65rem .85rem; border-radius: 8px; background: #fff7e8; color: #714818; font-size: .9rem; }
+.night-review-note p { margin: .25rem 0 0; }

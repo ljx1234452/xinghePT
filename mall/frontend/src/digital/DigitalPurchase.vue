@@ -1,14 +1,19 @@
 <script setup lang="ts">
-import { computed, reactive, shallowRef, watch } from 'vue'
+import { computed, reactive, shallowRef, useTemplateRef, watch } from 'vue'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
 import type { ProductVariant } from '../design-p0/model'
 import { buyerFields, channelNames, message, newGuestToken, newRequestId, orderHref, paymentInfo, placeOrder,
   DigitalRequestError, type BuyerOrder, type PaymentChannel, type PaymentInfo } from './api'
 import { rememberRecentOrder, rememberedToken } from './guest-orders'
+import { isNightReviewTime, nightReviewMessage, useNightReviewTime } from './platform-notice'
 import DigitalOrderView from './DigitalOrderView.vue'
 
 const props = defineProps<{ shop: string; productId: string; variant?: ProductVariant }>()
+const night = useNightReviewTime()
+const confirmation = useTemplateRef<HTMLDialogElement>('confirmation')
+const purchaseForm = useTemplateRef<HTMLFormElement>('purchaseForm')
+let pendingChannel: PaymentChannel | undefined
 const payment = shallowRef<PaymentInfo>()
 const loading = shallowRef(true)
 const busy = shallowRef(false)
@@ -35,6 +40,7 @@ let attempt: { fingerprint: string; id: string; token?: string } | undefined
 watch(() => [props.shop, props.productId, props.variant?.id] as const, async ([shop, product, variant], _previous, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
+  cancelConfirmation()
   loading.value = true
   error.value = ''
   try {
@@ -56,11 +62,34 @@ watch(() => props.variant?.id, () => {
   for (const key of Object.keys(inputs)) delete inputs[key]
 })
 
-async function submit(event: SubmitEvent) {
+function cancelConfirmation() {
+  pendingChannel = undefined
+  confirmation.value?.close()
+}
+
+watch(night, active => { if (!active) cancelConfirmation() })
+
+function submit(event: SubmitEvent) {
+  if (busy.value || confirmation.value?.open) return
   const channel = (event.submitter as HTMLButtonElement | null)?.value as PaymentChannel | undefined
+  const selected = channel || channelSelection.value
+  if (isNightReviewTime()) {
+    pendingChannel = selected
+    confirmation.value?.showModal()
+    return
+  }
+  void createOrder(selected)
+}
+
+function confirmOrder() {
+  const selected = pendingChannel
+  cancelConfirmation()
+  if (selected && purchaseForm.value?.reportValidity()) void createOrder(selected)
+}
+
+async function createOrder(selectedChannel: PaymentChannel) {
   const variant = props.variant
-  if (busy.value || !variant?.id || quantity.value < 1 || quantity.value > maximum.value) return
-  const selectedChannel = channel || channelSelection.value
+  if (busy.value || !channels.value.includes(selectedChannel) || !variant?.id || quantity.value < 1 || quantity.value > maximum.value) return
   busy.value = true
   error.value = ''
   const input = {
@@ -92,7 +121,7 @@ async function submit(event: SubmitEvent) {
     <p v-if="loading" role="status">正在读取付款方式…</p>
     <p v-if="error" class="digital-error" role="alert">{{ error }}</p>
     <p v-if="!loading && !channels.length && !error">当前暂无可用的付款方式。</p>
-    <form v-if="channels.length" class="digital-purchase-form" :aria-busy="busy" @submit.prevent="submit">
+    <form ref="purchaseForm" v-if="channels.length" class="digital-purchase-form" :aria-busy="busy" @submit.prevent="submit">
       <fieldset :disabled="busy || maximum < 1">
         <label>手机号
           <input v-model="phone" type="tel" inputmode="numeric" autocomplete="tel-national" required pattern="1[0-9]{10}" maxlength="11" placeholder="用于订单联系" />
@@ -105,11 +134,24 @@ async function submit(event: SubmitEvent) {
           <input v-model.number="quantity" type="number" inputmode="numeric" min="1" :max="maximum" required />
         </label>
         <p class="digital-purchase-total">应付 <strong>{{ formatPrice(total) }}</strong></p>
+        <p v-if="night" class="night-review-note">{{ nightReviewMessage }}</p>
         <div class="digital-actions">
           <button v-for="entry in channels" :key="entry" class="button primary" type="submit" :value="entry">{{ channelNames[entry] }}</button>
         </div>
       </fieldset>
     </form>
+    <dialog ref="confirmation" class="buyer-notice-dialog" aria-labelledby="night-confirm-title"
+      @cancel="cancelConfirmation" @click.self="cancelConfirmation">
+      <div class="buyer-notice-body">
+        <h2 id="night-confirm-title">夜间订单处理时间</h2>
+        <p>{{ nightReviewMessage }}</p>
+        <p>完成转账后请点击「我已支付」。如需立即使用，请考虑核款等待时间。</p>
+        <div class="digital-actions">
+          <button type="button" class="button secondary" autofocus @click="cancelConfirmation">暂不下单</button>
+          <button type="button" class="button primary" @click="confirmOrder">继续下单</button>
+        </div>
+      </div>
+    </dialog>
     <p v-if="maximum < 1" class="digital-muted">该规格暂时缺货</p>
   </section>
   <DigitalOrderView v-else :key="placed.order.number" :order-number="placed.order.number" :query-token="placed.token" :initial="placed.order" />

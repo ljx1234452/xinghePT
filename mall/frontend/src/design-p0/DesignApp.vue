@@ -21,6 +21,7 @@ import { shopAssistantHref } from '../order-design/support'
 import ProductList from './ProductList.vue'
 import ProductPreview from './ProductPreview.vue'
 import PublicShop from './PublicShop.vue'
+import PlatformNoticeModal from '../digital/PlatformNoticeModal.vue'
 import * as api from './live-api'
 import { OrderRequestError } from '../order-design/live-api'
 import { defaultQuery, matchesQuery, type ListQuery, type Product, type ProductInput, type ProductPage, type PublicationItem, type PublicationResult } from './model'
@@ -1029,6 +1030,7 @@ onUnmounted(() => {
           :list-href="listHref" :edit-href="productHref('edit', activeProduct.id)" :public-href="activeProduct.published ? publicHref(session, activeProduct.id) : undefined" />
 
         <template v-if="route.kind === 'shop'">
+          <PlatformNoticeModal v-if="currentPublicShop && !missingShop" />
           <PublicShop v-if="currentPublicShop && !route.id && !missingShop" :shop-name="currentPublicShop.name"
             :contact-href="live ? shopAssistantHref(route.shop) : undefined"
             :products="publicProducts" :keyword="publicFilters.keyword" :in-stock="publicFilters.inStock" :category="publicFilters.category"
