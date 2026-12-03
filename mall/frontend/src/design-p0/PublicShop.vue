@@ -424,4 +424,11 @@ async function clearFilters() {
   .catalog-open { display: none; }
   .shop-sign::after { right: -57px; opacity: .7; }
 }
+@media (max-width: 640px) {
+  .shop-sign { min-height: 72px; padding: 12px 16px; gap: 12px; }
+  .shop-sign h1 { font-size: 1.35rem; }
+  .shop-emblem { width: 44px; font-size: 1.25rem; }
+  .shop-contact { display: none; }
+  .floating-contact { padding: 9px 14px; font-size: .84rem; }
+}
 </style>

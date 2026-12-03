@@ -23,7 +23,7 @@ import ProductPreview from './ProductPreview.vue'
 import PublicShop from './PublicShop.vue'
 import PlatformNoticeModal from '../digital/PlatformNoticeModal.vue'
 import * as api from './live-api'
-import { OrderRequestError } from '../order-design/live-api'
+import { getCustomerSession, OrderRequestError } from '../order-design/live-api'
 import { defaultQuery, matchesQuery, type ListQuery, type Product, type ProductInput, type ProductPage, type PublicationItem, type PublicationResult } from './model'
 import * as prototypeCatalog from './prototype-catalog'
 import type { ShopId } from './prototype-catalog'
@@ -74,6 +74,39 @@ const shopMark = computed(() => live ? Array.from(shopName.value)[0] : previewCa
 const publicShop = computed(() => route.value.kind === 'shop' ? route.value.shop : undefined)
 const customerPages = computed(() => '/orders.html' + (publicShop.value ? '?shop=' + encodeURIComponent(publicShop.value) : ''))
 const isPublic = computed(() => route.value.kind === 'shop')
+const customerSignedIn = shallowRef(false)
+const accountHref = computed(() => {
+  if (customerSignedIn.value) return customerPages.value + '#orders'
+  const params = new URLSearchParams({ shop: publicShop.value ?? '', returnTo: hash.value })
+  return '/orders.html?' + params + '#orders'
+})
+
+watch(isPublic, (publicPage, _, onCleanup) => {
+  customerSignedIn.value = false
+  if (!live || !publicPage) return
+  let request: AbortController | undefined
+  async function refreshCustomer() {
+    request?.abort()
+    const controller = new AbortController()
+    request = controller
+    try {
+      const viewer = await getCustomerSession(controller.signal)
+      if (!controller.signal.aborted) customerSignedIn.value = !!viewer
+    } catch {
+      if (!controller.signal.aborted) customerSignedIn.value = false
+    }
+  }
+  void refreshCustomer()
+  function onVisible() { if (document.visibilityState === 'visible') void refreshCustomer() }
+  document.addEventListener('visibilitychange', onVisible)
+  function restored(event: PageTransitionEvent) { if (event.persisted) void refreshCustomer() }
+  window.addEventListener('pageshow', restored)
+  onCleanup(() => {
+    request?.abort()
+    document.removeEventListener('visibilitychange', onVisible)
+    window.removeEventListener('pageshow', restored)
+  })
+}, { immediate: true })
 const isEditor = computed(() => route.value.kind === 'new' || route.value.kind === 'edit')
 const publicProducts = shallowRef<Product[]>([])
 const digitalStorefront = computed(() => activeProduct.value?.productType === 'digital'
@@ -939,7 +972,9 @@ onUnmounted(() => {
 
       <CustomerHeader v-else :store-href="currentPublicShop ? returnToShop : shopHref(publicDirectory?.[0]?.id ?? 'a')"
         :customer-pages="live ? customerPages : undefined" :order-query-href="guestOrderHref(undefined, publicShop)"
-        :digital-only="digitalStorefront" current="store">
+        :digital-only="digitalStorefront" :messages-enabled="customerSignedIn"
+        :current="route.kind === 'shop' && !route.id ? 'store' : undefined">
+        <a v-if="live" class="customer-account" :href="accountHref">{{ customerSignedIn ? '已登录' : '登录 / 注册' }}</a>
         <a v-if="session && merchantReturnHref" :href="merchantReturnHref">返回商家工作台</a>
       </CustomerHeader>
 

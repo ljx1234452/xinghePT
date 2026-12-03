@@ -58,6 +58,8 @@ async function submit() {
       </div>
       <h1>{{ register ? '注册顾客账号' : '顾客登录' }}</h1>
       <p v-if="next === 'checkout'" class="subtle">登录后继续购买，已选商品和款式会保留。</p>
+      <p v-else-if="next === 'product'" class="subtle">登录后返回刚才浏览的商品。</p>
+      <p v-else-if="next === 'shop'" class="subtle">登录后返回刚才浏览的店铺。</p>
       <p v-else-if="next === 'orders'" class="subtle">登录后查看你的订单。</p>
       <p v-else-if="next === 'addresses'" class="subtle">登录后管理常用收货地址。</p>
       <p v-else-if="next === 'add-to-cart'" class="subtle">登录后会加入刚选的商品，并返回商品详情。</p>

@@ -143,3 +143,10 @@ main.customer-page {
   .customer-nav { gap: 2px; }
   .customer-nav > a { font-size: 13px; }
 }
+
+.customer-header-actions > .customer-account {
+  padding-inline: 12px;
+  border: 1px solid #cbdaf0;
+  border-radius: 999px;
+  background: #f4f8ff;
+}

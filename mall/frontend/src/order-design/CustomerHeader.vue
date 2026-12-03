@@ -26,7 +26,7 @@ const { messagesEnabled = true } = defineProps<{
       </a>
       <nav class="customer-nav" aria-label="顾客导航" :class="{ 'customer-nav-preview': customerPages === undefined,
         'customer-nav-digital': digitalOnly && customerPages !== undefined }">
-        <a :href="storeHref" :aria-current="current === 'store' ? 'page' : undefined">返回店铺</a>
+        <a :href="storeHref" :aria-current="current === 'store' ? 'page' : undefined">{{ current === 'store' ? '店铺首页' : '返回店铺' }}</a>
         <template v-if="customerPages !== undefined">
           <a :href="customerPages + '#orders'" :aria-current="current === 'orders' ? 'page' : undefined">我的订单</a>
           <a :href="orderQueryHref || '/digital.html'">订单查询</a>

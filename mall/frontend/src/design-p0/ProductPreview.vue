@@ -37,6 +37,17 @@ const cartError = shallowRef('')
 const cartDraft = shallowRef<CartDraft>()
 const cartDialog = useTemplateRef<HTMLDialogElement>('cartDialog')
 const digitalPurchase = useTemplateRef<HTMLElement>('digitalPurchase')
+const purchaseAboveViewport = shallowRef(false)
+watch(digitalPurchase, (section, _, onCleanup) => {
+  purchaseAboveViewport.value = false
+  if (!section) return
+  const observer = new IntersectionObserver(([entry]) => {
+    purchaseAboveViewport.value = !entry.isIntersecting && entry.boundingClientRect.bottom <= (entry.rootBounds?.top ?? 0)
+  }, { rootMargin: '-105px 0px 0px' })
+  observer.observe(section)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 const isDigital = computed(() => product.productType === 'digital')
 const failedImages = shallowRef<ReadonlySet<string>>(new Set())
 const shareState = shallowRef<'idle' | 'copied' | 'manual'>('idle')
@@ -164,8 +175,6 @@ async function copyLink() {
       </div>
     </header>
 
-    <a v-else class="preview-back public-back" :href="listHref">返回店铺</a>
-
     <div v-if="merchant" class="visibility-bar">
       <span class="preview-status" :class="{ 'preview-status-live': product.published }">
         {{ product.published ? '已上架' : '未上架' }}
@@ -190,18 +199,20 @@ async function copyLink() {
         </figure>
 
         <div class="detail-information">
-          <component
-            :is="merchant ? 'h2' : 'h1'"
-            :id="merchant ? 'merchant-product-preview-name' : 'public-product-detail-name'"
-            class="detail-name"
-          >{{ product.name }}</component>
-          <div class="detail-pricing" aria-live="polite" aria-atomic="true">
-            <p class="detail-price">{{ formatPrice(activePrice) }}</p>
-            <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock === 0 }">{{ stockLabel }}</p>
+          <div class="detail-summary">
+            <component
+              :is="merchant ? 'h2' : 'h1'"
+              :id="merchant ? 'merchant-product-preview-name' : 'public-product-detail-name'"
+              class="detail-name"
+            >{{ product.name }}</component>
+            <div class="detail-pricing" aria-live="polite" aria-atomic="true">
+              <p class="detail-price">{{ formatPrice(activePrice) }}</p>
+              <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock === 0 }">{{ stockLabel }}</p>
+            </div>
+            <p v-if="isDigital && (activeVariant?.warrantyTag || product.warrantyTag)" class="digital-warranty">
+              {{ activeVariant?.warrantyTag || product.warrantyTag }}
+            </p>
           </div>
-          <p v-if="isDigital && (activeVariant?.warrantyTag || product.warrantyTag)" class="digital-warranty">
-            {{ activeVariant?.warrantyTag || product.warrantyTag }}
-          </p>
 
           <fieldset v-if="variants.length" class="detail-variants">
             <legend>款式</legend>
@@ -249,7 +260,7 @@ async function copyLink() {
             <p class="digital-pre">{{ product.usageGuide }}</p>
           </section>
         </div>
-        <div v-if="!merchant && isDigital && purchaseShop" class="detail-actions digital-buybar">
+        <div v-if="!merchant && isDigital && purchaseShop" v-show="purchaseAboveViewport" class="detail-actions digital-buybar">
           <button type="button" class="button primary" :disabled="!activeStock"
             @click="digitalPurchase?.scrollIntoView({ block: 'start' })">{{ activeStock ? '立即购买' : '暂时缺货' }}</button>
         </div>
@@ -349,7 +360,6 @@ async function copyLink() {
   content: '';
 }
 .preview-back:hover { text-decoration: underline; text-underline-offset: .22em; }
-.public-back { margin-bottom: .7rem; }
 .toolbar-actions { display: flex; flex-wrap: wrap; gap: .5rem; padding-bottom: .15rem; }
 
 .visibility-bar {
@@ -609,7 +619,6 @@ async function copyLink() {
     align-items: stretch;
     gap: 1.2rem;
   }
-  .public-back { margin-top: -.4rem; margin-bottom: .45rem; }
   .detail-actions { padding-top: .1rem; }
   .detail-variants { margin-top: 1.15rem; }
 }
@@ -619,6 +628,26 @@ async function copyLink() {
   .toolbar-actions { width: 100%; }
   .toolbar-actions .button { flex: 1; white-space: nowrap; }
   .action-buttons > .button { flex: 1 1 auto; }
+}
+@media (max-width: 640px) {
+  .public-detail .preview-detail.digital-detail {
+    display: grid;
+    grid-template: "photo information" auto / 84px minmax(0, 1fr);
+    gap: 12px;
+    padding: 12px;
+  }
+  .public-detail .preview-detail.digital-no-image { grid-template: "information" auto / minmax(0, 1fr); }
+  .public-detail .digital-detail .detail-information { display: contents; }
+  .public-detail .digital-detail .hero-cover { width: 84px; height: 84px; aspect-ratio: 1; }
+  .public-detail .digital-detail .detail-summary { grid-area: information; min-width: 0; }
+  .public-detail .digital-detail .detail-name { font-size: 1.12rem; }
+  .public-detail .digital-detail .detail-pricing { margin-top: .35rem; gap: .35rem; }
+  .public-detail .digital-detail .detail-price { font-size: 1.35rem; }
+  .public-detail .digital-detail :is(.detail-variants, .digital-hero-purchase, .digital-supplement) {
+    grid-area: auto / 1 / auto / -1;
+    margin-top: 0;
+  }
+  .public-detail .digital-hero-purchase { scroll-margin-top: calc(var(--customer-header-height) + 8px); }
 }
 </style>
 

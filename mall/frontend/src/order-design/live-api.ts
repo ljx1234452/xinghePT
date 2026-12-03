@@ -39,8 +39,8 @@ function write(session: SessionCsrf, body: object, tenant?: string): RequestInit
 }
 
 // 顾客会话探测：未登录（401）返回 null，不视为异常
-export async function getCustomerSession() {
-  const response = await fetch('/api/customer/session', { cache: 'no-store' })
+export async function getCustomerSession(signal?: AbortSignal) {
+  const response = await fetch('/api/customer/session', { cache: 'no-store', signal })
   return response.status === 401 ? null : (await checked(response)).json() as Promise<CustomerSession>
 }
 

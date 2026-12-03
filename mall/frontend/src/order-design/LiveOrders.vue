@@ -20,7 +20,7 @@ import { shopAssistantHref, supportEntry } from './support'
 import * as api from './live-api'
 import { clearPendingCart, readPendingCart, saveCartNotice, type CartDraft } from './cart-resume'
 import { loadPublicProduct, loadPublicShops } from '../design-p0/live-api'
-import { shopHref } from '../design-p0/routes'
+import { readRoute, readShopFilters, shopHref } from '../design-p0/routes'
 import type { CartItem, CartSelection, CheckoutRequest, CheckoutResult, Customer, OrderAction, OrderView, SavedAddress, Variant } from './model'
 
 const params = new URLSearchParams(window.location.search)
@@ -30,6 +30,11 @@ const shopAssistant = params.get('assistant') === 'shop' || entry?.reference?.ki
 const initialSupport = shopAssistant ? undefined : entry
 const focusedTicket = params.get('ticket') ?? undefined
 const shop = params.get('shop') ?? ''
+// 只重建当前店铺的公开路由，回跳目的地始终位于本商城。
+const returnHash = params.get('returnTo') ?? ''
+const source = readRoute(returnHash).route
+const storefrontReturn = shop && source.kind === 'shop' && source.shop === shop
+  ? '/live.html' + shopHref(shop, source.id, readShopFilters(returnHash)) : undefined
 const productId = params.get('product') ?? ''
 const variantId = params.get('variant')
 const quantity = Number(params.get('quantity'))
@@ -110,6 +115,10 @@ async function reload() {
     if (request !== sequence) return
     customer.value = viewer
     if (!viewer) return
+    if (storefrontReturn && hash.value === '#orders') {
+      window.location.replace(storefrontReturn)
+      return
+    }
     if (current.adding) {
       // 未登录加购续传：登录成功后自动将 sessionStorage 中的待加购草稿写入服务端，随后跳回原商品详情页展示横幅
       if (pending) {
@@ -193,7 +202,9 @@ function placed(order: OrderView) {
   open(order)
 }
 
-function backToProduct() { window.location.href = productLink.value }
+function backToProduct() {
+  window.location.href = (hash.value === '#orders' && storefrontReturn) || productLink.value
+}
 function backToShop() { window.location.href = shopLink.value }
 function backToList() { window.location.hash = listLink }
 function backFromCheckout() {
@@ -234,7 +245,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
 
 <template>
   <CustomerHeader :store-href="shopLink" customer-pages="" :messages-enabled="!!customer"
-    :current="route.support ? 'messages' : route.cart || route.cartShop ? 'cart' : route.addresses ? 'addresses' : route.checkout || route.adding ? 'store' : 'orders'">
+    :current="route.support ? 'messages' : route.cart || route.cartShop ? 'cart' : route.addresses ? 'addresses' : route.checkout || route.adding ? undefined : 'orders'">
     <template v-if="customer">
       <span class="customer-header-name" :title="customer.nickname">{{ customer.nickname }}</span>
       <button type="button" aria-label="退出顾客账号" :disabled="signingOut" @click="signOut">退出</button>
@@ -249,7 +260,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
       <button v-if="!route.adding || pendingCart" type="button" class="button primary" @click="reload">{{ route.adding ? '重试加购' : '重试' }}</button>
       <a class="text" :href="route.cartShop ? '#cart' : route.checkout || route.adding ? productLink : listLink">{{ route.adding ? '返回修改' : '返回' }}</a>
     </section>
-    <CustomerAuth v-else-if="!customer" :next="route.support ? 'support' : route.adding ? 'add-to-cart' : route.checkout ? 'checkout' : route.addresses ? 'addresses' : route.cart ? 'cart' : 'orders'" :authenticate="authenticate"
+    <CustomerAuth v-else-if="!customer" :next="storefrontReturn && hash === '#orders' ? (source.kind === 'shop' && source.id ? 'product' : 'shop') : route.support ? 'support' : route.adding ? 'add-to-cart' : route.checkout ? 'checkout' : route.addresses ? 'addresses' : route.cart ? 'cart' : 'orders'" :authenticate="authenticate"
       @signed-in="reload" @back="backToProduct" />
     <SupportWorkspace v-else-if="route.support" role="customer" :session="customer" :initial-entry="initialSupport" :shop-entry="shopAssistant" />
     <CustomerAddressBook v-else-if="route.addresses" :session="customer" :checkout-link="returnCheckout" />
