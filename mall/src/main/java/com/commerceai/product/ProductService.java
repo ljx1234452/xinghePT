@@ -153,6 +153,32 @@ public class ProductService {
         return mapper.findByTenant(tenantId);
     }
 
+    /**
+     * 更新店铺商品的自定义展示顺序（同步影响 C 端店铺首页排序并失效公开目录缓存）。
+     */
+    @Transactional
+    public void updateSortOrder(String tenantId, List<String> productIds) {
+        if (productIds == null || productIds.isEmpty()) throw badRequest("请提供商品排序列表");
+        List<Product> existing = mapper.findByTenant(tenantId);
+        Set<String> validIds = new HashSet<>();
+        for (Product product : existing) validIds.add(product.id());
+
+        List<String> ordered = new ArrayList<>(existing.size());
+        Set<String> seen = new HashSet<>();
+        for (String id : productIds) {
+            if (!validIds.contains(id)) throw badRequest("存在不属于当前店铺的商品 ID");
+            if (!seen.add(id)) throw badRequest("商品排序列表中存在重复项");
+            ordered.add(id);
+        }
+        for (Product product : existing) {
+            if (seen.add(product.id())) ordered.add(product.id());
+        }
+        for (int i = 0; i < ordered.size(); i++) {
+            mapper.updateSortOrder(tenantId, ordered.get(i), i + 1);
+        }
+        events.publishEvent(new PublicCatalogChanged(tenantId));
+    }
+
     public List<PublicCatalogProduct> listForShop(String tenantId) {
         return mapper.findPublishedByTenant(tenantId);
     }

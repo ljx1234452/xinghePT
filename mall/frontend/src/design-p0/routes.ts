@@ -23,6 +23,7 @@ function decodeSegment(value = '') {
 // URL 查询参数与前端内部模型枚举之间的双向映射表
 const stockFromUrl = { in: 'inStock', out: 'outOfStock' } as const
 const sortableFields = {
+  displayOrder: 'displayOrder',
   nameAsc: 'nameAsc', nameDesc: 'nameDesc', priceAsc: 'priceAsc', priceDesc: 'priceDesc',
   stockAsc: 'stockAsc', stockDesc: 'stockDesc', productNoAsc: 'productNoAsc', productNoDesc: 'productNoDesc',
 } as const

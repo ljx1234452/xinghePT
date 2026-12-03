@@ -642,6 +642,12 @@ function clearSelection() {
   selectedIds.value = new Set()
 }
 
+async function saveSortAndReload(credentials: api.MerchantSession, productIds: string[]) {
+  await api.saveProductSortOrder(credentials, productIds)
+  notice.value = { text: '已保存店铺商品排序，C 端店铺首页已立即生效。', reset: false }
+  await loadCurrent()
+}
+
 function toggleSelection(id: string, checked: boolean) {
   if (writesUnavailable() || !listResult.value?.items.some(product => product.id === id)) return
   const selection = new Set(selectedIds.value)
@@ -998,6 +1004,8 @@ onUnmounted(() => {
         <ProductList v-if="route.kind === 'list' && session" :query="query" :result="listResult" :loading="loading" :error="readError"
           :writing-id="writingId" :feedback="rowFeedback" :href="productHref" :selected-ids="selectedIds"
           :batch-busy="batchBusy || findingOutOfStock || loggingOut"
+          :load-sort-products="live ? () => api.loadAllMerchantProducts(session!) : undefined"
+          :save-sort-order="live && liveSession ? (ids) => saveSortAndReload(liveSession!, ids) : undefined"
           @change="changeQuery" @reset="resetQuery" @retry="loadCurrent" @publication="confirmPublication"
           @toggle-selection="toggleSelection" @toggle-page-selection="togglePageSelection" @clear-selection="clearSelection"
           @batch-publication="confirmBatch" @unpublish-out-of-stock="confirmOutOfStock" />

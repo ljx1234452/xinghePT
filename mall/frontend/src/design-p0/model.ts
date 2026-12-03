@@ -57,7 +57,7 @@ export interface ListQuery {
   keyword: string
   status: 'all' | 'published' | 'unpublished'
   inventory: 'all' | 'inStock' | 'outOfStock'
-  sort: 'newest' | 'oldest' | 'nameAsc' | 'nameDesc' | 'priceAsc' | 'priceDesc' | 'stockAsc' | 'stockDesc'
+  sort: 'newest' | 'displayOrder' | 'oldest' | 'nameAsc' | 'nameDesc' | 'priceAsc' | 'priceDesc' | 'stockAsc' | 'stockDesc'
     | 'productNoAsc' | 'productNoDesc'
   minPriceCents?: number
   maxPriceCents?: number

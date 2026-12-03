@@ -74,6 +74,7 @@ public interface MerchantProductQueryMapper {
             <if test="published != null">AND p.published = #{published}</if>
             ORDER BY
             <choose>
+                <when test="sort == 'displayOrder'">p.sort_order ASC, p.product_no ASC</when>
                 <when test="sort == 'updatedAsc'">p.updated_at ASC</when>
                 <when test="sort == 'stockAsc'">p.stock ASC</when>
                 <when test="sort == 'stockDesc'">p.stock DESC</when>

@@ -5,7 +5,9 @@ import com.commerceai.platform.PlatformService.PublicShop;
 import com.commerceai.security.MerchantIdentity;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -77,6 +79,12 @@ public class ProductController {
         return products.setPublishedBatch(tenant(http), request);
     }
 
+    @PutMapping("/api/merchant/products/sort-order")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void updateSortOrder(HttpServletRequest http, @Valid @RequestBody SortOrderRequest request) {
+        products.updateSortOrder(tenant(http), request.productIds());
+    }
+
     @GetMapping("/api/shops")
     public List<PublicShop> shops() {
         return platform.publicShops();
@@ -103,4 +111,10 @@ public class ProductController {
     public record ShopCatalog(String shopName, List<PublicCatalogProduct> products) {}
 
     public record PublicationRequest(@NotNull(message = "请选择上架状态") Boolean published) {}
+
+    public record SortOrderRequest(
+            @NotNull(message = "请提供商品排序列表")
+            @Size(min = 1, max = 500, message = "排序商品数量超出限制")
+            List<@NotBlank(message = "商品 ID 不能为空") String> productIds
+    ) {}
 }

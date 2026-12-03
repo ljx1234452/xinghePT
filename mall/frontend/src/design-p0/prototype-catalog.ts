@@ -108,6 +108,7 @@ const productNames = new Intl.Collator('zh-CN')
 
 const sortFunctions: Record<ListQuery['sort'], (a: Product, b: Product) => number> = {
   newest: (a, b) => b.updatedAt.localeCompare(a.updatedAt),
+  displayOrder: (a, b) => (a.productNo ?? 0) - (b.productNo ?? 0),
   oldest: (a, b) => a.updatedAt.localeCompare(b.updatedAt),
   nameAsc: (a, b) => productNames.compare(a.name, b.name),
   nameDesc: (a, b) => productNames.compare(b.name, a.name),

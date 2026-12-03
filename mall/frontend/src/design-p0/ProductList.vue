@@ -9,7 +9,7 @@ import ProductImage from '../ProductImage.vue'
 import PriceRangeFilter from './PriceRangeFilter.vue'
 import { hasPartialStock, highestPrice, variantCount, type ListQuery, type Product, type ProductPage } from './model'
 
-const { query, result, loading, error, writingId, feedback, href, selectedIds, batchBusy } = defineProps<{
+const { query, result, loading, error, writingId, feedback, href, selectedIds, batchBusy, loadSortProducts, saveSortOrder } = defineProps<{
   query: ListQuery
   result?: ProductPage
   loading: boolean
@@ -19,6 +19,8 @@ const { query, result, loading, error, writingId, feedback, href, selectedIds, b
   href: (route: 'new' | 'edit' | 'preview', id?: string) => string
   selectedIds: ReadonlySet<string>
   batchBusy: boolean
+  loadSortProducts?: () => Promise<Product[]>
+  saveSortOrder?: (productIds: string[]) => Promise<void>
 }>()
 
 const emit = defineEmits<{
@@ -47,6 +49,7 @@ const inventory = [
 
 const sorts = [
   { id: 'newest', label: '最近更新' },
+  { id: 'displayOrder', label: '店铺展示顺序' },
   { id: 'oldest', label: '最早更新' },
   { id: 'productNoAsc', label: '商品编号升序' },
   { id: 'productNoDesc', label: '商品编号降序' },
@@ -178,12 +181,71 @@ function focusList() {
   panel.value?.scrollIntoView({ block: 'start' })
   panel.value?.focus({ preventScroll: true })
 }
+
+const sortDialog = useTemplateRef<HTMLDialogElement>('sortDialog')
+const sortItems = shallowRef<Product[]>([])
+const sortLoading = shallowRef(false)
+const sortSaving = shallowRef(false)
+const sortError = shallowRef('')
+
+async function openSortModal() {
+  if (!loadSortProducts) return
+  sortError.value = ''
+  sortLoading.value = true
+  sortItems.value = []
+  sortDialog.value?.showModal()
+  try {
+    sortItems.value = await loadSortProducts()
+  } catch (cause) {
+    sortError.value = cause instanceof Error ? cause.message : '加载商品列表失败，请重试。'
+  } finally {
+    sortLoading.value = false
+  }
+}
+
+function moveSortItem(index: number, delta: number) {
+  const target = index + delta
+  if (target < 0 || target >= sortItems.value.length) return
+  const next = [...sortItems.value]
+  const [moved] = next.splice(index, 1)
+  next.splice(target, 0, moved)
+  sortItems.value = next
+}
+
+function pinSortTop(index: number) {
+  if (index <= 0 || index >= sortItems.value.length) return
+  const next = [...sortItems.value]
+  const [moved] = next.splice(index, 1)
+  next.unshift(moved)
+  sortItems.value = next
+}
+
+async function submitSortOrder() {
+  if (!saveSortOrder || sortSaving.value || !sortItems.value.length) return
+  sortSaving.value = true
+  sortError.value = ''
+  try {
+    await saveSortOrder(sortItems.value.map(item => item.id))
+    sortDialog.value?.close()
+  } catch (cause) {
+    sortError.value = cause instanceof Error ? cause.message : '保存排序失败，请重试。'
+  } finally {
+    sortSaving.value = false
+  }
+}
 </script>
 
 <template>
   <header class="list-heading">
     <h1>商品列表</h1>
     <div class="list-heading-actions">
+      <button
+        v-if="loadSortProducts && saveSortOrder"
+        type="button"
+        class="button secondary"
+        :disabled="selectionLocked"
+        @click="openSortModal"
+      >调整店铺排序</button>
       <button
         type="button"
         class="button secondary"
@@ -416,6 +478,46 @@ function focusList() {
       </nav>
     </footer>
   </section>
+
+  <dialog ref="sortDialog" class="sort-dialog" aria-labelledby="sort-dialog-title" @cancel="sortSaving && $event.preventDefault()">
+    <div class="sort-dialog-head">
+      <div>
+        <h2 id="sort-dialog-title">调整 C 端店铺商品顺序</h2>
+        <p class="sort-dialog-sub">排序从上到下对应 C 端店铺首页展示顺序，保存后立即生效。</p>
+      </div>
+      <button type="button" class="button secondary sort-close" :disabled="sortSaving" @click="sortDialog?.close()">关闭</button>
+    </div>
+
+    <p v-if="sortError" class="sort-error" role="alert">{{ sortError }}</p>
+    <p v-if="sortLoading" class="sort-loading" role="status">正在读取当前店铺排序…</p>
+    <p v-else-if="!sortItems.length && !sortError" class="sort-loading">暂无可排序的商品</p>
+
+    <ol v-else class="sort-list">
+      <li v-for="(item, index) in sortItems" :key="item.id" class="sort-row">
+        <span class="sort-rank">{{ index + 1 }}</span>
+        <div class="sort-info">
+          <strong class="sort-name">{{ item.name }}</strong>
+          <span class="sort-meta">
+            {{ money.format(item.priceCents / 100) }} ·
+            <span :class="item.published ? 'sort-live' : 'sort-draft'">{{ item.published ? '已上架' : '未上架' }}</span>
+            <span v-if="item.stock <= 0" class="sort-oos"> · 缺货</span>
+          </span>
+        </div>
+        <div class="sort-controls">
+          <button type="button" class="sort-btn" :disabled="sortSaving || index === 0" @click="pinSortTop(index)">置顶</button>
+          <button type="button" class="sort-btn" :disabled="sortSaving || index === 0" aria-label="上移" @click="moveSortItem(index, -1)">↑</button>
+          <button type="button" class="sort-btn" :disabled="sortSaving || index === sortItems.length - 1" aria-label="下移" @click="moveSortItem(index, 1)">↓</button>
+        </div>
+      </li>
+    </ol>
+
+    <div class="sort-dialog-actions">
+      <button type="button" class="button secondary" :disabled="sortSaving" @click="sortDialog?.close()">取消</button>
+      <button type="button" class="button primary" :disabled="sortSaving || sortLoading || !sortItems.length" @click="submitSortOrder">
+        {{ sortSaving ? '正在保存…' : '保存排序' }}
+      </button>
+    </div>
+  </dialog>
 </template>
 
 <style scoped>
@@ -428,6 +530,75 @@ function focusList() {
 }
 
 .add-sign { font-size: 1rem; line-height: 1; }
+
+.sort-dialog {
+  width: min(640px, calc(100% - 24px));
+  max-height: min(85vh, 720px);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.sort-dialog::backdrop { background: #12254580; }
+.sort-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.sort-dialog-head h2 { margin: 0; font-size: 1.15rem; }
+.sort-dialog-sub { margin: 4px 0 0; font-size: .85rem; color: var(--muted); }
+.sort-close { min-height: 36px; padding-inline: 12px; }
+.sort-error { margin: 0 0 10px; color: #b42318; font-size: .88rem; }
+.sort-loading { margin: 20px 0; text-align: center; color: var(--muted); }
+.sort-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 52vh;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+}
+.sort-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fafcff;
+}
+.sort-rank {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: #e8f0fe;
+  color: #1e40af;
+  font-size: .82rem;
+  font-weight: 700;
+}
+.sort-info { display: grid; gap: 3px; min-width: 0; }
+.sort-name { font-size: .92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sort-meta { font-size: .8rem; color: var(--muted); }
+.sort-live { color: #15803d; font-weight: 600; }
+.sort-draft { color: #64748b; }
+.sort-oos { color: #b45309; }
+.sort-controls { display: flex; align-items: center; gap: 5px; }
+.sort-btn {
+  min-height: 32px;
+  padding: 0 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #1e293b;
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sort-btn:hover:not(:disabled) { border-color: var(--blue); color: var(--blue); background: #eff6ff; }
+.sort-btn:disabled { opacity: .4; cursor: default; }
+.sort-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 
 .catalog {
   --stock-badge-slot: 3.7rem;

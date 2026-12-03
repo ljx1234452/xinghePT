@@ -163,6 +163,15 @@ export interface AssistantPreview {
 }
 const assistantUrl = '/api/merchant/assistant'
 const draftUrl = (id: string) => assistantUrl + '/draft/' + encodeURIComponent(id)
+export async function loadAllMerchantProducts(shop: string): Promise<Product[]> {
+  const items = await json<VersionedProduct[]>(productsUrl, merchantRead(shop))
+  return items.map(normalize)
+}
+
+export async function saveProductSortOrder(session: MerchantSession, productIds: string[]): Promise<void> {
+  await request(`${productsUrl}/sort-order`, write(session, 'PUT', { productIds }))
+}
+
 export const loadAssistant = (shop: string) => json<AssistantSettings>(assistantUrl, merchantRead(shop))
 export const saveAssistant = (session: MerchantSession, expectedDraftId: string | null, content: AssistantPolicy) =>
   json<AssistantSettings>(assistantUrl + '/draft', write(session, 'PUT', { expectedDraftId, content }))

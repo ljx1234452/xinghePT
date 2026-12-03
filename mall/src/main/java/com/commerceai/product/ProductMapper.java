@@ -59,12 +59,13 @@ public interface ProductMapper {
     long allocatedProductNumber(@Param("tenantId") String tenantId);
 
     @Insert("""
-            INSERT INTO product (id, tenant_id, product_no, name, price_cents, stock, published, image_url, description,
-                                 updated_at, product_type, category_name, warranty_tag, usage_guide, delivery_mode)
-            VALUES (#{product.id}, #{tenantId}, #{product.productNo}, #{product.name}, #{product.priceCents},
-                    #{product.stock}, #{product.published}, #{product.imageUrl}, #{product.description},
-                    #{product.updatedAt}, #{product.productType}, #{product.categoryName}, #{product.warrantyTag},
-                    #{product.usageGuide}, #{product.deliveryMode})
+            INSERT INTO product (id, tenant_id, product_no, sort_order, name, price_cents, stock, published, image_url,
+                                 description, updated_at, product_type, category_name, warranty_tag, usage_guide,
+                                 delivery_mode)
+            VALUES (#{product.id}, #{tenantId}, #{product.productNo}, #{product.productNo}, #{product.name},
+                    #{product.priceCents}, #{product.stock}, #{product.published}, #{product.imageUrl},
+                    #{product.description}, #{product.updatedAt}, #{product.productType}, #{product.categoryName},
+                    #{product.warrantyTag}, #{product.usageGuide}, #{product.deliveryMode})
             """)
     void insert(@Param("tenantId") String tenantId, @Param("product") Product product);
 
@@ -74,7 +75,7 @@ public interface ProductMapper {
     @Select("SELECT " + PRODUCT_COLUMNS + " " + """
              FROM product
             WHERE tenant_id = #{tenantId}
-            ORDER BY updated_at DESC, created_at DESC, id DESC
+            ORDER BY sort_order ASC, product_no ASC, updated_at DESC, id DESC
             """)
     List<Product> findByTenant(@Param("tenantId") String tenantId);
 
@@ -84,9 +85,12 @@ public interface ProductMapper {
                        AS max_price_cents, p.product_type, p.category_name, p.warranty_tag
             FROM product p
             WHERE p.tenant_id = #{tenantId} AND p.published = TRUE
-            ORDER BY p.updated_at DESC, p.created_at DESC, p.id DESC
+            ORDER BY p.sort_order ASC, p.product_no ASC, p.updated_at DESC, p.id DESC
             """)
     List<PublicCatalogProduct> findPublishedByTenant(@Param("tenantId") String tenantId);
+
+    @Update("UPDATE product SET sort_order = #{sortOrder} WHERE tenant_id = #{tenantId} AND id = #{id}")
+    int updateSortOrder(@Param("tenantId") String tenantId, @Param("id") String id, @Param("sortOrder") int sortOrder);
 
     @Select("SELECT " + PRODUCT_COLUMNS + " " + """
              FROM product
