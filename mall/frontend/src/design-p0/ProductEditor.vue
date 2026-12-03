@@ -12,6 +12,7 @@ import { formatPrice } from '../format-price'
 import type { Product, ProductInput, ProductVariant } from './model'
 import type { MerchantSession } from '../product-api'
 import { modeNames, type DeliveryKind, type DeliveryMode } from '../digital/api'
+import { parseDigitalGuide } from '../digital/digital-guide'
 import UpstreamBinding from '../digital/UpstreamBinding.vue'
 
 type Field = 'name' | 'price' | 'stock' | 'imageUrl' | 'description'
@@ -86,6 +87,13 @@ const dirty = computed(() => Object.keys(draft).some(
 )))
 const pending = computed(() => props.busy || readingImage.value !== null)
 const displayName = computed(() => draft.name.trim())
+const guideStatus = computed(() => {
+  const raw = draft.usageGuide.trim()
+  if (!raw) return '未填写（支持纯文本或 digital_guide_v1 结构化 JSON）'
+  const parsed = parseDigitalGuide(raw)
+  if (parsed) return `已识别结构化详情：${parsed.sections.length} 个分节`
+  return raw.startsWith('{') ? 'JSON 格式未完整匹配 digital_guide_v1，将按纯文本展示' : '纯文本模式'
+})
 const variantPrices = computed(() => variants.map(variant => parseAmount(variant.price)))
 const variantStock = computed(() => variants.map(variant => parseStock(variant.stock)))
 // 多款式模式下商品基准价取所有款式的最低价，最高价用于实时预览区间展示
@@ -469,7 +477,10 @@ function submit(event: SubmitEvent) {
                   <option v-for="(title, mode) in modeNames" :key="mode" :value="mode">{{ title }}</option>
                 </select>
               </label>
-              <label class="digital-editor-wide">使用说明 <textarea v-model="draft.usageGuide" class="field-control" rows="4" maxlength="20000" /></label>
+              <label class="digital-editor-wide">使用说明 / 结构化详情
+                <textarea v-model="draft.usageGuide" class="field-control" rows="5" maxlength="50000" />
+                <span class="field-hint">{{ guideStatus }}</span>
+              </label>
             </fieldset>
             <div class="editor-field">
               <div class="field-label">

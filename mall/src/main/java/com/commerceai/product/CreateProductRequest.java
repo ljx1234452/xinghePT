@@ -44,7 +44,7 @@ public record CreateProductRequest(
         @Size(max = 16) String productType,
         @Size(max = 40) String categoryName,
         @Size(max = 40) String warrantyTag,
-        @Size(max = 20000) String usageGuide,
+        @Size(max = 50000) String usageGuide,
         @Size(max = 20) String deliveryMode
 ) {
     public CreateProductRequest {

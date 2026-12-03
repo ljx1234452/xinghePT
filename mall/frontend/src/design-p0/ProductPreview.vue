@@ -13,6 +13,8 @@ import { addCartItem, getCustomerSession, OrderRequestError } from '../order-des
 import { cartHref, clearPendingCart, readPendingCart, resumeCartAfterLogin, savePendingCart, takeCartNotice, type CartDraft } from '../order-design/cart-resume'
 import { shopAssistantHref } from '../order-design/support'
 import DigitalPurchase from '../digital/DigitalPurchase.vue'
+import DigitalGuideView from '../digital/DigitalGuideView.vue'
+import { parseDigitalGuide } from '../digital/digital-guide'
 
 const {
   product, shopName, merchant, listHref, editHref, publicHref, shareHref, purchaseShop,
@@ -74,6 +76,7 @@ const stockLabel = computed(() => {
   return merchant ? `有货 · 库存 ${activeStock.value.toLocaleString('zh-CN')} 件` : '有货'
 })
 const description = computed(() => product.description.trim())
+const parsedGuide = computed(() => parseDigitalGuide(product.usageGuide))
 const visibilityMessage = computed(() => product.published
   ? '此商品已上架，顾客可以查看公开详情。'
   : '此商品未上架，仅有权限的本店商家可预览。')
@@ -217,6 +220,11 @@ async function copyLink() {
               </label>
             </div>
           </fieldset>
+
+          <div v-if="!merchant && isDigital && purchaseShop" ref="digitalPurchase" class="digital-checkout-anchor digital-hero-purchase">
+            <DigitalPurchase :key="product.id" :shop="purchaseShop" :product-id="product.id" :variant="activeVariant" />
+            <a class="preview-back" :href="shopAssistantHref(purchaseShop, 'product', product.id)">联系商家</a>
+          </div>
         </div>
 
         <section v-if="description && !isDigital" class="detail-intro">
@@ -229,14 +237,17 @@ async function copyLink() {
             <h2 class="intro-heading">商品介绍</h2>
             <p>{{ description }}</p>
           </section>
-          <section v-if="product.usageGuide">
+          <section v-if="parsedGuide" class="digital-structured-guide">
+            <h2 class="intro-heading">宝贝详情</h2>
+            <DigitalGuideView
+              :guide="parsedGuide"
+              :support-href="!merchant && purchaseShop ? shopAssistantHref(purchaseShop, 'product', product.id) : undefined"
+            />
+          </section>
+          <section v-else-if="product.usageGuide">
             <h2 class="intro-heading">使用说明</h2>
             <p class="digital-pre">{{ product.usageGuide }}</p>
           </section>
-          <div v-if="!merchant && purchaseShop" ref="digitalPurchase" class="digital-checkout-anchor">
-            <DigitalPurchase :key="product.id" :shop="purchaseShop" :product-id="product.id" :variant="activeVariant" />
-            <a class="preview-back" :href="shopAssistantHref(purchaseShop, 'product', product.id)">联系商家</a>
-          </div>
         </div>
         <div v-if="!merchant && isDigital && purchaseShop" class="detail-actions digital-buybar">
           <button type="button" class="button primary" :disabled="!activeStock"
@@ -410,7 +421,9 @@ async function copyLink() {
 .without-actions.without-intro { grid-template-areas: 'photo information'; grid-template-rows: auto; }
 .preview-detail.digital-detail { grid-template-areas: 'photo information' 'intro intro'; grid-template-rows: auto auto; }
 .preview-detail.digital-no-image { grid-template: 'information' 'intro' / minmax(0, 1fr); }
-.digital-supplement { display: grid; gap: 1rem; }
+.digital-supplement { display: grid; gap: 1.25rem; min-width: 0; max-width: 100%; }
+.digital-structured-guide { min-width: 0; max-width: 100%; }
+.digital-hero-purchase { margin-top: 1.25rem; }
 .digital-checkout-anchor > a { display: inline-flex; margin-top: .75rem; }
 
 .hero-cover {
