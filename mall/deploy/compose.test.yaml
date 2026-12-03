@@ -17,6 +17,18 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   mall:
     build:
       context: .
@@ -24,9 +36,15 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "8818:8818"
     environment:
+      SPRING_PROFILES_ACTIVE: redis-session
+      SPRING_SESSION_TIMEOUT: 7d
+      XINGHE_REDIS_HOST: redis
+      XINGHE_REDIS_PORT: "6379"
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
       XINGHE_RECEIPT_OCR_MODEL: ${XINGHE_RECEIPT_OCR_MODEL:-qwen-vl-ocr}
@@ -51,3 +69,4 @@ services:
 
 volumes:
   mysql-data:
+  redis-data:
