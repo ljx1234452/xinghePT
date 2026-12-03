@@ -241,7 +241,8 @@ class DigitalOrders {
         if (manual && !Boolean.TRUE.equals(input.manualDeliveryClear()))
             throw bad("请确认尚未完成手动履约，或已撤销实际充值");
         jdbc.update("""
-                UPDATE mall_order SET refund_previous_status = ?, status = 'refund_pending', upstream_next_check_at = NULL
+                UPDATE mall_order SET refund_previous_status = ?, status = 'refund_pending', upstream_next_check_at = NULL,
+                    refund_started_at = CURRENT_TIMESTAMP(6)
                 WHERE shop_id = ? AND number = ?
                 """, order.status(), shop, number);
         return merchantView(store.lock(shop, number), true);
@@ -253,7 +254,9 @@ class DigitalOrders {
         if (!"refund_pending".equals(order.status())) throw conflict("订单当前不在退款处理中");
         if (!Boolean.TRUE.equals(input.noRefund())) throw bad("请确认未发起退款，或渠道已明确退款失败");
         jdbc.update("""
-                UPDATE mall_order SET status = ?, refund_previous_status = NULL WHERE shop_id = ? AND number = ?
+                UPDATE mall_order SET status = ?, refund_previous_status = NULL, refund_started_at = NULL,
+                    manual_delivery_started_at = IF(status = 'delivering', CURRENT_TIMESTAMP(6), manual_delivery_started_at)
+                WHERE shop_id = ? AND number = ?
                 """, order.refundPreviousStatus(), shop, number);
         return merchantView(store.lock(shop, number), true);
     }

@@ -85,7 +85,7 @@ class DigitalOrderStore {
     void cancel(Row order, String kind, String reason) {
         jdbc.update("""
                 UPDATE mall_order SET status = 'cancelled', closed_at = CURRENT_TIMESTAMP(6), close_kind = ?,
-                    cancel_reason = ?, upstream_next_check_at = NULL, refund_previous_status = NULL
+                    cancel_reason = ?, upstream_next_check_at = NULL, refund_previous_status = NULL, refund_started_at = NULL
                 WHERE number = ?
                 """, kind, reason, order.number());
         if (!lockProduct(order.shop(), order.product())) return;

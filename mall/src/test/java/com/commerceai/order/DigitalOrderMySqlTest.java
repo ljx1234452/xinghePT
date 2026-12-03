@@ -31,6 +31,7 @@ import org.springframework.transaction.annotation.Transactional;
 import static com.commerceai.security.SecurityFixtures.merchant;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -50,7 +51,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.url=jdbc:mysql://127.0.0.1:${XINGHE_TEST_DB_PORT:3307}/xinghe_mall_test"
                 + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true",
         "spring.datasource.username=xinghe_test",
-        "spring.datasource.password=${XINGHE_TEST_DB_PASSWORD}"
+        "spring.datasource.password=${XINGHE_TEST_DB_PASSWORD}",
+        "xinghe.monitor.scheduled-enabled=false", "xinghe.monitor.webhook-enabled=false"
 })
 @AutoConfigureMockMvc
 @RecordApplicationEvents
@@ -70,7 +72,11 @@ class DigitalOrderMySqlTest {
     @Autowired private DigitalOrderStore digitalStore;
     @Autowired private CustomerAccounts accounts;
     @Autowired private ApplicationEvents events;
+    @Autowired private ShopMonitor monitor;
+    @Autowired private MonitorNotifications notifications;
+    @Autowired private tools.jackson.databind.json.JsonMapper json;
     @MockitoBean private AiviphaoClient upstream;
+    @MockitoBean private MerchantNotifyService notify;
 
     @BeforeEach
     void enablePayments() throws Exception {
@@ -545,6 +551,97 @@ class DigitalOrderMySqlTest {
         assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
         assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 1)).isTrue();
         assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(1);
+    }
+
+    @Test
+    void monitorUsesCheckoutEligibilityAndOnlyShowsTheCurrentShop() throws Exception {
+        Product product = product("local_pool", "card_secret", null);
+        String order = number(place(order(product, "{}")));
+        marked(order);
+        jdbc.update("UPDATE mall_order SET buyer_marked_paid_at = TIMESTAMPADD(MINUTE, -12, CURRENT_TIMESTAMP(6)) WHERE number = ?", order);
+        String qr = createFixedQr("different amount", 1000);
+        verifyQr(qr);
+        paymentQr.checkImages();
+        monitor.run("a", false);
+        monitor.run("a", false);
+        var board = monitor.overview("a");
+        assertThat(board.alerts()).extracting(MonitorAlerts.Alert::title)
+                .contains("商品缺可用收款码", "本地卡密余量不足", "待核款超过 10 分钟");
+        assertThat(board.notifications()).extracting(MonitorNotifications.Delivery::title).doesNotHaveDuplicates();
+
+        String replacement = createFixedQr("exact amount", 2990);
+        verifyQr(replacement);
+        monitor.run("a", false);
+        assertThat(monitor.overview("a").alerts()).anySatisfy(alert -> {
+            assertThat(alert.key()).startsWith("qr_missing:");
+            assertThat(alert.status()).isEqualTo("resolved");
+        });
+
+        String overview = "/api/merchant/monitor/overview";
+        mvc.perform(get(overview).with(merchant("a"))).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.orders.paidPendingConfirm").value(1))
+                .andExpect(jsonPath("$.notifyWebhookUrl").doesNotHaveJsonPath());
+        mvc.perform(get(overview).with(merchant("b"))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.orders.paidPendingConfirm").value(0)).andExpect(jsonPath("$.alerts").isEmpty());
+        mvc.perform(post("/api/merchant/monitor/check-now").with(merchant("b")))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void upstreamInspectionIsReadOnlyAndKeepsPreviousSamplesDuringAnOutage() {
+        var product = product("upstream_api", "card_secret", null);
+        when(upstream.availableFor("a")).thenReturn(true);
+        when(upstream.connect()).thenReturn(new AiviphaoClient.Balance("Fixture", 30000L));
+        when(upstream.inventory(any(), any(), any())).thenReturn(json.readTree("{\"count\":0}"));
+
+        monitor.run("a", false);
+        assertThat(monitor.overview("a").alerts()).extracting(MonitorAlerts.Alert::title).contains("上游断货");
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
+
+        when(upstream.connect()).thenThrow(AiviphaoClient.Failure.class);
+        when(upstream.inventory(any(), any(), any())).thenThrow(AiviphaoClient.Failure.class);
+        monitor.run("a", false);
+        assertThat(monitor.overview("a").alerts()).extracting(MonitorAlerts.Alert::title).doesNotContain("上游连接异常");
+        monitor.run("a", false);
+        var outage = monitor.overview("a");
+        assertThat(outage.upstream().staleVariants()).isEqualTo(1);
+        assertThat(outage.upstream().connection().balanceCents()).isEqualTo(30000L);
+        assertThat(outage.alerts()).filteredOn(alert -> alert.status().equals("active"))
+                .extracting(MonitorAlerts.Alert::title).contains("上游连接异常", "上游断货");
+        assertThat(jdbc.queryForObject("SELECT stock FROM monitor_inventory WHERE shop_id = 'a'", Integer.class)).isZero();
+        doReturn(new AiviphaoClient.Balance("Fixture", 35000L)).when(upstream).connect();
+        doReturn(json.readTree("{\"count\":3}")).when(upstream).inventory(any(), any(), any());
+        monitor.run("a", false);
+        monitor.run("a", false);
+        assertThat(monitor.overview("a").notifications()).extracting(MonitorNotifications.Delivery::title)
+                .containsOnlyOnce("星河商城已恢复 · 上游连接异常", "星河商城已恢复 · 上游断货");
+        verify(upstream, times(0)).trade(any());
+    }
+
+    @Test
+    void monitorRetriesNotificationAndRejectsCrossShopRetry() throws Exception {
+        String title = "监控通知测试";
+        notifications.enqueue("a", title, "test", "digital/monitor", "red");
+        long id = notifications.recent("a").getFirst().id();
+        when(notify.deliver("a", title, "test", "digital/monitor", "red"))
+                .thenReturn(MerchantNotifyService.Result.UNCONFIGURED, MerchantNotifyService.Result.FAILED, MerchantNotifyService.Result.SENT);
+        notifications.sendDue();
+        assertThat(notifications.recent("a").getFirst().status()).isEqualTo("waiting_config");
+        assertThat(notifications.recent("a").getFirst().attempts()).isZero();
+        String retry = "/api/merchant/monitor/notifications/{id}/retry";
+        mvc.perform(post(retry, id).with(merchant("b")).with(csrf().asHeader())).andExpect(status().isNotFound());
+        mvc.perform(post(retry, id).with(merchant("a")).with(csrf().asHeader())).andExpect(status().isOk());
+
+        notifications.sendDue();
+        assertThat(notifications.recent("a").getFirst().status()).isEqualTo("pending");
+        assertThat(notifications.recent("a").getFirst().attempts()).isEqualTo(1);
+        notifications.sendDue();
+        verify(notify, times(2)).deliver("a", title, "test", "digital/monitor", "red");
+        jdbc.update("UPDATE monitor_notification SET next_at = CURRENT_TIMESTAMP(6) WHERE id = ?", id);
+        notifications.sendDue();
+        assertThat(notifications.recent("a").getFirst().status()).isEqualTo("sent");
+        assertThat(notifications.recent("a").getFirst().attempts()).isEqualTo(2);
     }
 
     private ResultActions refundAction(String number, String action, String body, String shop) throws Exception {

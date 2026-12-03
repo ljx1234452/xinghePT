@@ -33,13 +33,12 @@ class FixedPaymentQr {
     private static final Duration VALIDITY = Duration.ofMinutes(40);
     private static final Set<String> REPORT_REASONS = Set.of("invalid", "network", "failed", "debited");
     private final JdbcTemplate jdbc;
-    private final MerchantNotifyService notify;
     private final ApplicationEventPublisher events;
     private final ConcurrentHashMap<String, Check> cache = new ConcurrentHashMap<>();
+    private volatile Instant lastImageScan;
 
-    FixedPaymentQr(JdbcTemplate jdbc, MerchantNotifyService notify, ApplicationEventPublisher events) {
+    FixedPaymentQr(JdbcTemplate jdbc, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
-        this.notify = notify;
         this.events = events;
     }
 
@@ -97,7 +96,7 @@ class FixedPaymentQr {
     @Transactional
     void verify(String shop, String id, String operator) {
         var image = image(shop, id);
-        if (!inspect(image, false)) throw conflict("图片无法识别，请上传新版本");
+        if (!inspect(image)) throw conflict("图片无法识别，请上传新版本");
         if (jdbc.update("""
                 UPDATE shop_payment_qr SET verified_at = CURRENT_TIMESTAMP(6), verified_by = ?, enabled = TRUE,
                     updated_by = ?, updated_at = CURRENT_TIMESTAMP(6)
@@ -184,6 +183,11 @@ class FixedPaymentQr {
         return status != null && status.good() && status.at().plus(VALIDITY).isAfter(Instant.now());
     }
 
+    boolean imageScanFresh() {
+        Instant scanned = lastImageScan;
+        return scanned != null && scanned.plus(VALIDITY).isAfter(Instant.now());
+    }
+
     @Scheduled(initialDelay = 1000, fixedDelay = 900_000)
     void checkImages() {
         jdbc.query("""
@@ -191,17 +195,14 @@ class FixedPaymentQr {
                 WHERE q.revoked = FALSE AND (q.enabled = TRUE OR EXISTS (
                     SELECT 1 FROM mall_order o WHERE o.payment_qr_id = q.id AND o.status = 'unpaid'))
                 """, row -> {
-            inspect(new Image(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getString(5)), true);
+            inspect(new Image(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getString(5)));
         });
+        lastImageScan = Instant.now();
     }
 
-    private boolean inspect(Image image, boolean alert) {
+    private boolean inspect(Image image) {
         boolean good = image.hash().equals(hash(image.url())) && readable(image.url());
-        var previous = cache.put(image.id(), new Check(Instant.now(), good));
-        if (alert && !good && (previous == null || previous.good())) {
-            notify.paymentCodeAlert(image.shop(),
-                    "收款码 " + image.label() + " 的图片损坏或被修改，已停止分配，请上传新码。");
-        }
+        cache.put(image.id(), new Check(Instant.now(), good));
         return good;
     }
 

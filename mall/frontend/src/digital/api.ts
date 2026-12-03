@@ -91,9 +91,10 @@ function write(method: string, payload?: unknown, session?: SessionCsrf, headers
   }
 }
 
-export function merchant<T>(session: MerchantSession, endpoint: string, method = 'GET', payload?: unknown) {
-  return request<T>('/api/merchant/' + endpoint,
-    write(method, payload, method === 'GET' ? undefined : session, { 'X-Expected-Tenant': session.tenantId }))
+export function merchant<T>(session: MerchantSession, endpoint: string, method = 'GET', payload?: unknown, signal?: AbortSignal) {
+  return request<T>('/api/merchant/' + endpoint, {
+    ...write(method, payload, method === 'GET' ? undefined : session, { 'X-Expected-Tenant': session.tenantId }), signal,
+  })
 }
 
 export function paymentInfo(shop: string, productId: string, variantId: string, signal?: AbortSignal) {

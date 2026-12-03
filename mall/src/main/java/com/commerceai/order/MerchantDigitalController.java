@@ -32,11 +32,11 @@ class MerchantDigitalController {
     private final FixedPaymentQr qr;
     private final PaymentReceipts receipts;
     private final PaymentReceiptOcrService receiptOcr;
-    private final UpstreamScheduler scheduler;
+    private final MonitorUpstream stock;
 
     MerchantDigitalController(DigitalOrders orders, DigitalFulfillment fulfillment, DigitalShopSettings settings,
                               MerchantNotifyService notify, AiviphaoClient upstream, LocalCardInventory cards,
-                              FixedPaymentQr qr, PaymentReceipts receipts, UpstreamScheduler scheduler, PaymentReceiptOcrService receiptOcr) {
+                              FixedPaymentQr qr, PaymentReceipts receipts, MonitorUpstream stock, PaymentReceiptOcrService receiptOcr) {
         this.orders = orders;
         this.fulfillment = fulfillment;
         this.settings = settings;
@@ -46,7 +46,7 @@ class MerchantDigitalController {
         this.qr = qr;
         this.receipts = receipts;
         this.receiptOcr = receiptOcr;
-        this.scheduler = scheduler;
+        this.stock = stock;
     }
 
     @GetMapping("/api/merchant/payment-qrs")
@@ -190,10 +190,10 @@ class MerchantDigitalController {
     }
 
     @PostMapping("/api/merchant/upstream/sync-stock")
-    ResponseEntity<UpstreamScheduler.SyncResult> syncUpstreamStock(HttpServletRequest request) {
+    ResponseEntity<MonitorUpstream.SyncResult> syncUpstreamStock(HttpServletRequest request) {
         String shop = shop(request);
         if (!upstream.availableFor(shop)) throw DigitalOrders.conflict("本店尚未启用上游接口");
-        return noStore(scheduler.syncStockForShop(shop));
+        return noStore(stock.syncStockForShop(shop));
     }
 
     private JsonNode upstreamResult(String shop, java.util.function.Supplier<JsonNode> call) {

@@ -101,7 +101,8 @@ class DigitalFulfillment {
             if (!"manual".equals(mode)) throw bad("直充订单请选择上游或手动履约");
             jdbc.update("""
                     UPDATE mall_order SET status = 'delivering', delivery_mode = 'manual', delivery_note = ?,
-                        confirmed_paid_at = COALESCE(confirmed_paid_at, CURRENT_TIMESTAMP(6)), upstream_next_check_at = NULL
+                        confirmed_paid_at = COALESCE(confirmed_paid_at, CURRENT_TIMESTAMP(6)), upstream_next_check_at = NULL,
+                        manual_delivery_started_at = CURRENT_TIMESTAMP(6)
                     WHERE number = ?
                     """, note, number);
         } else {

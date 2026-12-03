@@ -18,6 +18,11 @@ class DigitalShopSettings {
         this.jdbc = jdbc;
     }
 
+    String notifyWebhook(String shop) {
+        var urls = jdbc.queryForList("SELECT notify_webhook_url FROM shop_payment_settings WHERE shop_id = ?", String.class, shop);
+        return urls.isEmpty() ? null : urls.getFirst();
+    }
+
     Settings get(String shop) {
         return jdbc.query("""
                 SELECT wechat_qr_url, alipay_qr_url, payment_notice, contact_wechat, notify_webhook_url, low_balance_threshold_cents

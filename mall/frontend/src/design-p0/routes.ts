@@ -12,7 +12,7 @@ export type Route = { kind: 'list' | 'new' } | { kind: 'edit' | 'preview'; id: s
   | { kind: 'after-sales'; id?: string }
   | { kind: 'support' }
   | { kind: 'assistant' }
-  | { kind: 'digital'; tab: 'orders' | 'settings' | 'cards'; number?: string }
+  | { kind: 'digital'; tab: 'orders' | 'settings' | 'cards' | 'monitor'; number?: string }
 
 export interface ShopFilters { keyword: string; inStock: boolean; category?: string }
 
@@ -65,7 +65,7 @@ export function readRoute(hash: string): { route: Route; query: ListQuery } {
     return { route: { kind: 'orders', number: decodeSegment(id) || undefined }, query }
   }
   if (section === 'digital' && !rest.length) {
-    const tab = id === 'settings' || id === 'cards' ? id : 'orders'
+    const tab = id === 'settings' || id === 'cards' || id === 'monitor' ? id : 'orders'
     return { route: { kind: 'digital', tab, number: tab === 'orders' ? decodeSegment(action) || undefined : undefined }, query }
   }
   if (section === 'after-sales' && !action && !rest.length) {
