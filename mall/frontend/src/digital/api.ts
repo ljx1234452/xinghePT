@@ -1,7 +1,7 @@
 import type { MerchantSession, SessionCsrf } from '../product-api'
 
 export type PaymentChannel = 'wechat_qr' | 'alipay_qr'
-export type DeliveryMode = 'upstream_api' | 'local_pool' | 'manual'
+export type DeliveryMode = 'local_then_upstream' | 'upstream_api' | 'local_pool' | 'manual'
 export type DeliveryKind = 'card_secret' | 'direct_recharge'
 export type DigitalStatus = 'unpaid' | 'paid_pending_confirm' | 'fulfilling' | 'reconcile_required'
   | 'delivering' | 'fulfill_failed' | 'refund_pending' | 'delivered' | 'cancelled'
@@ -19,7 +19,12 @@ export const statusLabels: Record<DigitalStatus, string> = {
 }
 
 export const channelNames: Record<PaymentChannel, string> = { wechat_qr: '微信支付', alipay_qr: '支付宝' }
-export const modeNames: Record<DeliveryMode, string> = { upstream_api: '上游发货', local_pool: '本地卡密池', manual: '手动发货' }
+export const modeNames: Record<DeliveryMode, string> = {
+  local_then_upstream: '本地优先（缺货走上游）',
+  upstream_api: '上游发货',
+  local_pool: '本地卡密池',
+  manual: '手动发货',
+}
 
 export interface BuyerField { name: string; label: string; required: boolean; placeholder?: string }
 export interface PaymentInfo { wechatEnabled: boolean; alipayEnabled: boolean; paymentNotice: string; contactWechat: string; fixedAmount: boolean }

@@ -41,6 +41,7 @@ const emit = defineEmits<{
   pendingImage: [value: boolean]
 }>()
 
+const rechargeModes = { upstream_api: modeNames.upstream_api, manual: modeNames.manual }
 const maxStock = 2_147_483_647
 const maxPriceCents = 999_999_999
 const maxCoverBytes = 1024 * 1024
@@ -58,7 +59,7 @@ const draft = reactive({
   categoryName: '',
   warrantyTag: '',
   usageGuide: '',
-  deliveryMode: 'upstream_api' as DeliveryMode,
+  deliveryMode: 'local_then_upstream' as DeliveryMode,
 })
 const saved = shallowRef({ ...draft })
 const variantMode = shallowRef(false)
@@ -144,7 +145,7 @@ watch(() => [props.product?.id, props.product?.revision], () => {
     categoryName: product?.categoryName ?? 'AI 会员',
     warrantyTag: product?.warrantyTag ?? '',
     usageGuide: product?.usageGuide ?? '',
-    deliveryMode: product?.deliveryMode ?? 'upstream_api',
+    deliveryMode: product?.deliveryMode ?? 'local_then_upstream',
   })
   saved.value = { ...draft }
   const restored = (product?.variants ?? []).map(variant => makeVariant({
@@ -183,12 +184,22 @@ function changeProductType() {
   if (draft.productType === 'digital') setVariantMode(true)
 }
 
+function variantModeFor(variant: VariantDraft): DeliveryMode {
+  const mode = variant.deliveryMode || draft.deliveryMode
+  return variant.deliveryKind === 'direct_recharge' && !(mode in rechargeModes) ? 'upstream_api' : mode
+}
+
+function changeDeliveryKind(variant: VariantDraft) {
+  if (variant.deliveryKind === 'direct_recharge' && variant.deliveryMode && !(variant.deliveryMode in rechargeModes)) {
+    variant.deliveryMode = ''
+  }
+}
+
 function bindVariant(variant: VariantDraft, value: { code: string; race: string; sku: string; fields?: string }) {
   variant.upstreamCode = value.code
   variant.upstreamRace = value.race
   variant.upstreamSkuJson = value.sku
   if (value.fields) variant.buyerFieldsJson = value.fields
-  variant.deliveryMode = 'upstream_api'
 }
 
 function boundPrice(values: (number | null)[], bound: (...values: number[]) => number) {
@@ -365,7 +376,7 @@ function validateVariants(): { items: ProductVariant[]; firstInvalid?: string } 
     if (invalid) firstInvalid ??= `#p0-variant-${variant.key}-${invalid}`
     if (priceCents !== null && quantity !== null) {
       const digital = draft.productType === 'digital' ? {
-        warrantyTag: variant.warrantyTag, badgeText: variant.badgeText, deliveryMode: variant.deliveryMode || draft.deliveryMode,
+        warrantyTag: variant.warrantyTag, badgeText: variant.badgeText, deliveryMode: variantModeFor(variant),
         deliveryKind: variant.deliveryKind, upstreamCode: variant.upstreamCode, upstreamRace: variant.upstreamRace,
         upstreamSkuJson: variant.upstreamSkuJson, buyerFieldsJson: variant.buyerFieldsJson,
       } : {}
@@ -414,7 +425,7 @@ function submit(event: SubmitEvent) {
     published: action.value === 'publish' || Boolean(props.product?.published),
     variants: variantValidation.items,
     productType: draft.productType, categoryName: draft.categoryName, warrantyTag: draft.warrantyTag,
-    usageGuide: draft.usageGuide, deliveryMode: draft.deliveryMode,
+    usageGuide: draft.usageGuide, deliveryMode: draft.productType === 'digital' ? draft.deliveryMode : undefined,
   })
 }
 </script>
@@ -657,17 +668,21 @@ function submit(event: SubmitEvent) {
                     <label>质保 <input v-model="variant.warrantyTag" class="field-control" maxlength="40" /></label>
                     <label>亮点标签 <input v-model="variant.badgeText" class="field-control" maxlength="24" /></label>
                     <label>交付类型
-                      <select v-model="variant.deliveryKind" class="field-control">
+                      <select v-model="variant.deliveryKind" class="field-control" @change="changeDeliveryKind(variant)">
                         <option value="card_secret">卡密</option><option value="direct_recharge">直充</option>
                       </select>
                     </label>
                     <label>发货方式
                       <select v-model="variant.deliveryMode" class="field-control">
-                        <option value="">跟随商品默认</option>
-                        <option v-for="(title, mode) in modeNames" :key="mode" :value="mode">{{ title }}</option>
+                        <option value="">{{ variant.deliveryKind === 'direct_recharge' && !(draft.deliveryMode in rechargeModes) ? '默认上游发货' : '跟随商品默认' }}</option>
+                        <option v-for="(title, mode) in variant.deliveryKind === 'direct_recharge' ? rechargeModes : modeNames"
+                          :key="mode" :value="mode">{{ title }}</option>
                       </select>
                     </label>
-                    <template v-if="(variant.deliveryMode || draft.deliveryMode) === 'upstream_api'">
+                    <p v-if="variantModeFor(variant) === 'local_then_upstream'" class="field-hint digital-editor-wide">
+                      可售库存由商家维护。若要在本地卡密不足时采购，请绑定上游商品。
+                    </p>
+                    <template v-if="variantModeFor(variant) === 'upstream_api' || variantModeFor(variant) === 'local_then_upstream'">
                       <UpstreamBinding v-if="session" :session="session" @bind="bindVariant(variant, $event)" />
                       <label>上游商品对接码 <input v-model="variant.upstreamCode" class="field-control" maxlength="64" /></label>
                       <label>上游类别 <input v-model="variant.upstreamRace" class="field-control" maxlength="80" /></label>

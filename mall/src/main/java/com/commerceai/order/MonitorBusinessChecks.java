@@ -68,15 +68,17 @@ class MonitorBusinessChecks {
 
     private void checkCards(String shop) {
         var findings = jdbc.query("""
-                SELECT p.name, v.name, v.id, (
+                SELECT p.name, v.name, v.id, v.delivery_mode, (
                     SELECT COUNT(*) FROM local_card_key k WHERE k.shop_id = p.tenant_id AND k.product_id = p.id
                       AND (k.variant_id = v.id OR k.variant_id IS NULL) AND k.status = 'available'
                 ) AS remaining
                 FROM product p JOIN product_variant v ON v.product_id = p.id
-                WHERE p.tenant_id = ? AND p.product_type = 'digital' AND p.published = TRUE AND v.delivery_mode = 'local_pool'
+                WHERE p.tenant_id = ? AND p.product_type = 'digital' AND p.published = TRUE AND v.delivery_mode IN ('local_pool', 'local_then_upstream')
                 HAVING remaining <= ? ORDER BY remaining, v.id
                 """, (row, index) -> new Finding("card_low:" + row.getString(3), "warning", "本地卡密余量不足",
-                row.getString(1) + " / " + row.getString(2) + " · 剩余 " + row.getInt(4) + " 条", CARD_TARGET, 1), shop, LOW_CARDS);
+                row.getString(1) + " / " + row.getString(2) + " · 剩余 " + row.getInt(5) + " 条"
+                        + ("local_then_upstream".equals(row.getString(4)) ? "，不足时可能改走上游采购" : ""),
+                CARD_TARGET, 1), shop, LOW_CARDS);
         alerts.record(shop, "cards", findings, Set.of(), true);
     }
 

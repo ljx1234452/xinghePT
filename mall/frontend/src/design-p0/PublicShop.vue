@@ -128,7 +128,7 @@ async function clearFilters() {
                 <span v-if="product.stock <= 0" class="badge badge-restock">12小时内补货</span>
                 <template v-if="product.productType === 'digital'">
                   <span v-if="product.deliveryMode === 'manual'" class="badge badge-manual">人工发货</span>
-                  <span v-else-if="(!product.deliveryMode || product.deliveryMode === 'upstream_api' || product.deliveryMode === 'local_pool') && !formatWarrantyBadge(product.warrantyTag).includes('自动发货')"
+                  <span v-else-if="(!product.deliveryMode || product.deliveryMode === 'upstream_api' || product.deliveryMode === 'local_pool' || product.deliveryMode === 'local_then_upstream') && !formatWarrantyBadge(product.warrantyTag).includes('自动发货')"
                     class="badge badge-automatic">自动发货</span>
                 </template>
                 <span v-if="formatWarrantyBadge(product.warrantyTag)" class="badge badge-warranty">{{ product.warrantyTag?.trim() }}</span>

@@ -43,18 +43,23 @@ const canStartRefund = computed(() => {
 })
 const canConfirm = computed(() => order.value?.status === 'paid_pending_confirm' || order.value?.status === 'fulfill_failed')
 const recharge = computed(() => order.value?.deliveryKind === 'direct_recharge')
-const availableModes = computed<DeliveryMode[]>(() => [
-  ...(props.upstreamEnabled && order.value?.status !== 'fulfill_failed' ? ['upstream_api' as const] : []),
-  ...(!recharge.value ? ['local_pool' as const] : []),
-  'manual',
-])
+const availableModes = computed<DeliveryMode[]>(() => {
+  const modes: DeliveryMode[] = []
+  if (order.value?.status !== 'fulfill_failed') {
+    if (!recharge.value) modes.push('local_then_upstream')
+    if (props.upstreamEnabled) modes.push('upstream_api')
+  }
+  if (!recharge.value) modes.push('local_pool')
+  modes.push('manual')
+  return modes
+})
 const canReconcile = computed(() => order.value?.deliveryMode === 'upstream_api' && !!order.value.upstreamRequestNo
   && ['fulfilling', 'reconcile_required', 'delivering'].includes(order.value.status))
 const canResolve = computed(() => canReconcile.value && order.value?.status !== 'fulfilling')
 const canComplete = computed(() => recharge.value && order.value?.status === 'delivering'
   && (order.value.deliveryMode !== 'upstream_api' || !!order.value.upstreamTradeNo))
 const canCancel = computed(() => order.value?.status === 'unpaid' || order.value?.status === 'paid_pending_confirm')
-const selectedMode = computed(() => availableModes.value.includes(mode.value) ? mode.value : availableModes.value[0])
+const selectedMode = computed(() => availableModes.value.includes(mode.value) ? mode.value : recharge.value ? 'manual' : 'local_pool')
 
 async function load() {
   busy.value = true
@@ -252,7 +257,11 @@ onMounted(load)
           </select>
         </label>
         <label v-if="selectedMode === 'manual' && !recharge">交付卡密 <textarea v-model="secret" required rows="4" maxlength="12000" /></label>
-        <label v-if="selectedMode !== 'upstream_api'">买家可见说明 <textarea v-model="deliveryNote" rows="2" maxlength="4000" /></label>
+        <p v-if="selectedMode === 'local_then_upstream'" class="digital-muted">本地卡密足够时整单从本地发货。不足时整单向上游采购，请确认规格已绑定可用上游。</p>
+        <label v-if="selectedMode !== 'upstream_api'">
+          {{ selectedMode === 'local_then_upstream' ? '买家可见说明（本地发货时展示）' : '买家可见说明' }}
+          <textarea v-model="deliveryNote" rows="2" maxlength="4000" />
+        </label>
         <button type="submit" class="button primary" :disabled="busy || proofPending">
           {{ order.status === 'fulfill_failed' ? '改用所选方式履约' : '确认收款并发货' }}
         </button>

@@ -38,6 +38,9 @@ public class ProductService {
     private static final Instant MYSQL_MIN_TIMESTAMP = Instant.parse("1970-01-01T00:00:01Z");
     private static final Instant MYSQL_MAX_TIMESTAMP = Instant.parse("2038-01-19T03:14:07.999999Z");
 
+    private static final Set<String> DELIVERY_MODES = Set.of("local_then_upstream", "upstream_api", "local_pool", "manual");
+    private static final Set<String> RECHARGE_MODES = Set.of("upstream_api", "manual");
+
     private final ProductMapper mapper;
     private final ApplicationEventPublisher events;
 
@@ -279,8 +282,9 @@ public class ProductService {
         if (!request.isPricingComplete()) throw badRequest("单款商品须填写售价和库存");
         String type = option(request.productType(), previous == null ? "physical" : previous.productType(),
                 Set.of("physical", "digital"), "商品类型无效");
-        String mode = option(request.deliveryMode(), previous == null ? "upstream_api" : previous.deliveryMode(),
-                Set.of("upstream_api", "local_pool", "manual"), "发货方式无效");
+        String defaultMode = "digital".equals(type) ? "local_then_upstream" : "upstream_api";
+        String mode = option(request.deliveryMode(), previous == null ? defaultMode : previous.deliveryMode(),
+                DELIVERY_MODES, "发货方式无效");
         List<ProductVariant> variants = request.variants() == null ? null
                 : normalizeVariants(request.variants(), previousVariants, mode);
         boolean hasVariants = variants != null && !variants.isEmpty();
@@ -314,10 +318,13 @@ public class ProductService {
                 throw badRequest("第 " + (variants.size() + 1) + " 个款式的照片须为 1 MB 以内的 JPG、PNG 或 WebP 图片");
             }
             var previous = previousVariants.stream().filter(item -> id.equals(item.id())).findFirst().orElse(null);
-            String mode = option(request.deliveryMode(), previous == null ? defaultMode : previous.deliveryMode(),
-                    Set.of("upstream_api", "local_pool", "manual"), "规格发货方式无效");
             String kind = option(request.deliveryKind(), previous == null ? "card_secret" : previous.deliveryKind(),
                     Set.of("card_secret", "direct_recharge"), "规格交付类型无效");
+            boolean recharge = "direct_recharge".equals(kind);
+            String inheritedMode = previous == null ? defaultMode : previous.deliveryMode();
+            if (recharge && !RECHARGE_MODES.contains(inheritedMode)) inheritedMode = "upstream_api";
+            String mode = option(request.deliveryMode(), inheritedMode, DELIVERY_MODES, "规格发货方式无效");
+            if (recharge && !RECHARGE_MODES.contains(mode)) throw badRequest("直充规格请选择上游或手动发货");
             variants.add(new ProductVariant(id, request.name(), request.price().movePointRight(2).intValueExact(),
                     request.stock(), image, textOr(request.warrantyTag(), previous == null ? "" : previous.warrantyTag()),
                     textOr(request.badgeText(), previous == null ? "" : previous.badgeText()), mode, kind,
@@ -346,7 +353,7 @@ public class ProductService {
             if ("upstream_api".equals(variant.deliveryMode())
                     && (variant.upstreamCode() == null || variant.upstreamCode().isBlank())) throw badRequest("上游发货规格须绑定商品");
             if ("direct_recharge".equals(variant.deliveryKind())
-                    && ("local_pool".equals(variant.deliveryMode()) || DigitalProductFields.fields(variant.buyerFieldsJson())
+                    && (!RECHARGE_MODES.contains(variant.deliveryMode()) || DigitalProductFields.fields(variant.buyerFieldsJson())
                     .stream().noneMatch(DigitalProductFields.BuyerField::required))) {
                 throw badRequest("直充规格须设置必填接收账号，并选择上游或手动发货");
             }

@@ -18,7 +18,7 @@ import static com.commerceai.order.DigitalShopSettings.bad;
 @Service
 class DigitalFulfillment {
     private static final Set<String> ACTIVE = Set.of("fulfilling", "reconcile_required", "delivering");
-    private static final Set<String> MODES = Set.of("upstream_api", "local_pool", "manual");
+    private static final Set<String> MODES = Set.of("local_then_upstream", "upstream_api", "local_pool", "manual");
     private final DigitalOrderStore store;
     private final JdbcTemplate jdbc;
     private final AiviphaoClient upstream;
@@ -81,14 +81,31 @@ class DigitalFulfillment {
             throw conflict("订单当前状态无法再次发货");
         }
         if (!MODES.contains(mode)) throw bad("请选择发货方式");
-        if (fallback && "upstream_api".equals(mode)) throw conflict("请处理原采购记录或选择本地、手动履约");
+        boolean localFirst = "local_then_upstream".equals(mode);
+        boolean upstreamMode = localFirst || "upstream_api".equals(mode);
+        if (upstreamMode && (fallback || order.requestNo() != null)) {
+            throw conflict("请处理原采购记录或选择本地、手动履约");
+        }
+        if (localFirst && "direct_recharge".equals(order.kind())) {
+            throw bad("直充订单请选择上游或手动履约");
+        }
         if (!fallback) paymentReceipts.confirm(order, command.payment(), operator);
         String note = DigitalShopSettings.text(command.manualNote(), 4000, "交付说明");
-        if ("upstream_api".equals(mode)) {
-            if (order.requestNo() != null) throw conflict("请核对原上游采购");
-            if (!upstream.availableFor(shop)) throw conflict("本店尚未启用上游采购");
-            if (order.snapshot().upstreamCode() == null || order.snapshot().upstreamCode().isBlank())
-                throw conflict("这个规格下单时没有绑定上游商品");
+        if (localFirst) {
+            String secret = takeCards(order);
+            if (secret != null) {
+                deliver(order, "local_pool", secret, note, null, null);
+                return store.lock(shop, number);
+            }
+        }
+        if (upstreamMode) {
+            boolean bound = order.snapshot().upstreamCode() != null && !order.snapshot().upstreamCode().isBlank();
+            boolean enabled = upstream.availableFor(shop);
+            if (localFirst && (!bound || !enabled)) {
+                throw conflict("本地卡密库存不足，且没有可用的上游渠道，请先导入卡密或改选手动发货");
+            }
+            if (!enabled) throw conflict("本店尚未启用上游采购");
+            if (!bound) throw conflict("这个规格下单时没有绑定上游商品");
             String request = String.format(Locale.ROOT, "%018d", ThreadLocalRandom.current().nextLong(1_000_000_000_000_000_000L));
             jdbc.update("""
                     UPDATE mall_order SET status = 'fulfilling', delivery_mode = 'upstream_api',
@@ -106,22 +123,23 @@ class DigitalFulfillment {
                     WHERE number = ?
                     """, note, number);
         } else {
-            String secret = "local_pool".equals(mode) ? cards(order)
+            String secret = "local_pool".equals(mode) ? takeCards(order)
                     : DigitalShopSettings.text(command.manualSecret(), 12000, "卡密");
+            if (secret == null) throw conflict("卡密库存不足，请导入卡密或选择其他发货方式");
             if (secret.isBlank()) throw bad("请填写交付卡密");
             deliver(order, mode, secret, note, null, null);
         }
         return store.lock(shop, number);
     }
 
-    private String cards(DigitalOrderStore.Row order) {
+    private String takeCards(DigitalOrderStore.Row order) {
         var keys = jdbc.query("""
                 SELECT id, secret_text FROM local_card_key
                 WHERE shop_id = ? AND product_id = ? AND (variant_id = ? OR variant_id IS NULL) AND status = 'available'
                 ORDER BY variant_id IS NULL, created_at, id LIMIT ? FOR UPDATE
                 """, (row, index) -> new Card(row.getString(1), row.getString(2)),
                 order.shop(), order.product(), order.variant(), order.quantity());
-        if (keys.size() != order.quantity()) throw conflict("卡密库存不足，请导入卡密或选择其他发货方式");
+        if (keys.size() != order.quantity()) return null;
         for (var key : keys) {
             jdbc.update("""
                     UPDATE local_card_key SET status = 'sold', order_number = ?, sold_at = CURRENT_TIMESTAMP(6) WHERE id = ?

@@ -16,7 +16,7 @@ class MonitorUpstream {
             FROM product_variant v JOIN product p ON p.id = v.product_id
             LEFT JOIN monitor_inventory i ON i.shop_id = p.tenant_id AND i.variant_id = v.id AND i.binding = """ + BINDING + """
 
-            WHERE p.tenant_id = ? AND p.product_type = 'digital' AND v.delivery_mode = 'upstream_api'
+            WHERE p.tenant_id = ? AND p.product_type = 'digital' AND v.delivery_mode IN ('upstream_api', 'local_then_upstream')
               AND v.upstream_code IS NOT NULL AND v.upstream_code <> ''
             """;
     private final JdbcTemplate jdbc;
@@ -73,9 +73,11 @@ class MonitorUpstream {
 
     private SyncResult checkInventory(String shop, boolean updateStoreStock, boolean bounded) {
         var variants = jdbc.query("SELECT p.id, v.id, v.upstream_code, v.upstream_race, v.upstream_sku_json, " + BINDING
-                + " AS binding " + BOUND + " ORDER BY i.checked_at, p.published DESC, v.id" + (bounded ? " LIMIT 24" : ""),
+                + " AS binding, v.delivery_mode " + BOUND
+                + (updateStoreStock && !bounded ? " AND v.delivery_mode = 'upstream_api'" : "")
+                + " ORDER BY i.checked_at, p.published DESC, v.id" + (bounded ? " LIMIT 24" : ""),
                 (row, index) -> new Variant(row.getString(1), row.getString(2), row.getString(3), row.getString(4),
-                        row.getString(5), row.getString(6)), shop);
+                        row.getString(5), row.getString(6), row.getString(7)), shop);
         long deadline = System.nanoTime() + Duration.ofSeconds(25).toNanos();
         int synced = 0;
         int failed = 0;
@@ -83,7 +85,8 @@ class MonitorUpstream {
             if (Thread.currentThread().isInterrupted() || (bounded && System.nanoTime() >= deadline)) break;
             Integer count = inventoryCount(variant);
             recordInventory(shop, variant, count);
-            if (count != null && (!updateStoreStock || orders.syncUpstreamStock(shop, variant.product(), variant.id(),
+            boolean writeBack = updateStoreStock && "upstream_api".equals(variant.mode());
+            if (count != null && (!writeBack || orders.syncUpstreamStock(shop, variant.product(), variant.id(),
                     variant.code(), variant.race(), variant.sku(), count))) synced++;
             else failed++;
         }
@@ -135,5 +138,5 @@ class MonitorUpstream {
     record Connection(Instant checkedAt, Boolean ok, Integer durationMs, Long balanceCents, Instant balanceCheckedAt) {}
     record Inventory(String variant, String product, String name, Integer count, boolean checked, boolean fresh) {}
     record SyncResult(int synced, int failed) {}
-    private record Variant(String product, String id, String code, String race, String sku, String binding) {}
+    private record Variant(String product, String id, String code, String race, String sku, String binding, String mode) {}
 }
