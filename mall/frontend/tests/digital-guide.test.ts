@@ -105,8 +105,9 @@ describe('structured guide', () => {
     expect(wrapper.get('.digital-receipt-number input').attributes('value')).toBe(firstNumber)
     expect(wrapper.get('.digital-guide-details .dg-compact').text()).toContain('第一节')
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      '/api/customer/session',
       '/api/public/shops/b/payment-info?productId=test-product&variantId=variant',
-      '/api/customer/session', '/api/public/orders',
+      '/api/public/orders',
     ])
   })
 })

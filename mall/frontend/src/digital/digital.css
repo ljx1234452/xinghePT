@@ -45,6 +45,18 @@
 .digital-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .digital-receipt-number { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; align-items: end; }
 .digital-paybox, .digital-delivery, .digital-progress, .digital-token { margin-top: 1rem; padding: 1rem; background: var(--digital-paper); border-radius: .6rem; }
+.digital-delivery { margin-block: .55rem .8rem; padding: .75rem; }
+.digital-delivery .digital-actions { margin-top: .45rem; }
+.digital-guest-login-tip, .digital-credential-card {
+  margin-block: .7rem 1rem; padding: .75rem; border: 1px solid #e0c38f; border-radius: .6rem;
+  background: #fff8e9; color: #65401b;
+}
+.digital-guest-login-tip a { display: inline-block; margin-inline-start: .65rem; color: var(--digital-blue); font-weight: 700; }
+.digital-guest-login-tip p, .digital-credential-card p { margin: 0 0 .6rem; }
+.digital-credential-card code { white-space: normal; overflow-wrap: anywhere; user-select: text; }
+.digital-credential-card .digital-actions { align-items: start; }
+.digital-credential-card .digital-actions > div { min-width: 0; }
+.digital-copy-note { display: block; margin-block-start: .3rem; grid-column: 1 / -1; font-size: .875rem; overflow-wrap: anywhere; }
 .digital-guide-details { min-width: 0; margin-top: .85rem; border: 1px solid var(--digital-line); border-radius: .55rem; background: #fff; }
 .digital-guide-details > summary { padding: .65rem .8rem; cursor: pointer; font-weight: 650; }
 .digital-guide-details > summary:focus-visible { outline: 2px solid var(--digital-blue); outline-offset: 2px; }

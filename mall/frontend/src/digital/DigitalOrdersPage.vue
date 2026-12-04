@@ -202,9 +202,14 @@ function forgetOrders() {
       </section>
     </template>
     <template v-else>
+      <DigitalOrderView v-if="selected" :key="selected.number"
+        :order-number="selected.number" :query-token="selected.token" @loaded="rememberAuthorizedOrder" />
       <section v-if="recent.length" class="digital-panel" aria-labelledby="recent-orders">
         <div class="digital-section-heading">
-          <h2 id="recent-orders">此浏览器最近订单</h2>
+          <div>
+            <h2 id="recent-orders">此浏览器最近订单</h2>
+            <p class="digital-muted">这些记录仅保存在此浏览器。清除浏览器数据、退出无痕窗口或换设备后，记录可能丢失。请另行保存订单号和查单凭证。</p>
+          </div>
           <button type="button" class="button secondary" @click="forgetOrders">清除此浏览器记录</button>
         </div>
         <ul class="digital-list">
@@ -216,8 +221,6 @@ function forgetOrders() {
           </li>
         </ul>
       </section>
-      <DigitalOrderView v-if="selected" :key="selected.number"
-        :order-number="selected.number" :query-token="selected.token" @loaded="rememberAuthorizedOrder" />
       <section class="digital-panel" aria-label="订单查询方式">
         <h1 v-if="!selected">查询游客数字订单</h1>
         <h2 v-else>查询其他订单</h2>

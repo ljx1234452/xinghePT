@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, shallowRef, watch } from 'vue'
 import { copyText } from '../copy-text'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
@@ -18,7 +18,11 @@ const parsedGuide = computed(() => parseDigitalGuide(order.value?.usageGuide))
 const lastRefresh = shallowRef<Date>()
 const refreshFailed = shallowRef(false)
 const error = shallowRef('')
+type CopyField = 'number' | 'delivery' | 'credentials' | 'token' | 'wechat'
+const copiedField = shallowRef<CopyField>()
 const copyStatus = shallowRef('')
+let copyTimer: number | undefined
+let copySequence = 0
 const busy = shallowRef(false)
 const loading = shallowRef(false)
 const issue = shallowRef<PaymentIssue>('invalid')
@@ -102,7 +106,7 @@ watch(() => [props.orderNumber, props.queryToken] as const, ([number, token], _p
   refreshFailed.value = false
   order.value = props.initial
   error.value = ''
-  copyStatus.value = ''
+  clearCopy()
   loading.value = !props.initial
   refresh = () => { window.clearTimeout(timer); void load() }
   if (number && !props.initial) refresh()
@@ -165,8 +169,23 @@ function reloadCode() {
   refresh?.()
 }
 
-async function copy(value: string) {
-  copyStatus.value = await copyText(value) ? '已复制' : '请长按文字或使用系统复制功能'
+function clearCopy() {
+  ++copySequence
+  window.clearTimeout(copyTimer)
+  copiedField.value = undefined
+  copyStatus.value = ''
+}
+
+onBeforeUnmount(clearCopy)
+
+async function copy(field: CopyField, value: string) {
+  clearCopy()
+  const sequence = copySequence
+  const copied = await copyText(value)
+  if (sequence !== copySequence) return
+  copiedField.value = field
+  copyStatus.value = copied ? '已复制' : '当前浏览器限制自动复制，请长按或手动选中上方文本复制'
+  copyTimer = window.setTimeout(clearCopy, 5000)
 }
 </script>
 
@@ -182,10 +201,47 @@ async function copy(value: string) {
       <p v-if="night && !paymentBlocked && ((order.status === 'unpaid' && !timedOut) || order.status === 'paid_pending_confirm')"
         class="night-review-note">夜间人工核款预计于北京时间当日 09:00 起陆续处理。{{ order.status === 'unpaid' ? '请在倒计时内付款。' : '已提交付款信息，请勿重复付款。' }}</p>
       <p class="digital-line-title">{{ order.itemName }} · {{ order.variantName }} × {{ order.quantity }}</p>
+      <div v-if="order.status === 'delivered'" class="digital-delivery">
+        <label v-if="order.deliverySecret">交付内容
+          <textarea readonly :value="order.deliverySecret" rows="3" @focus="($event.target as HTMLTextAreaElement).select()" />
+        </label>
+        <div v-if="order.deliverySecret" class="digital-actions">
+          <button type="button" class="button primary" @click="copy('delivery', order.deliverySecret)">复制卡密</button>
+          <span v-if="copiedField === 'delivery'" class="digital-muted" role="status">{{ copyStatus }}</span>
+        </div>
+        <p v-if="order.maskedRecipient">充值账号 {{ order.maskedRecipient }}</p>
+        <p v-if="order.deliveryNote" class="digital-pre">{{ order.deliveryNote }}</p>
+        <details v-if="order.usageGuide" class="digital-guide-details">
+          <summary>使用说明</summary>
+          <DigitalGuideView v-if="parsedGuide" :guide="parsedGuide" :sticky-nav="false" compact />
+          <p v-else class="digital-pre">{{ order.usageGuide }}</p>
+        </details>
+      </div>
       <div class="digital-receipt-number">
         <label>订单号 <input :value="order.number" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
-        <button type="button" class="button secondary" @click="copy(order.number)">复制订单号</button>
+        <button type="button" class="button secondary" @click="copy('number', order.number)">复制订单号</button>
+        <span v-if="copiedField === 'number'" class="digital-copy-note digital-muted" role="status">{{ copyStatus }}</span>
       </div>
+
+      <section v-if="queryToken" class="digital-credential-card" aria-labelledby="guest-credential-heading">
+        <h2 id="guest-credential-heading">请立即保存游客查单凭证</h2>
+        <p>清除浏览器数据或换设备后，本地记录可能丢失。请保存订单号和查单凭证，以便查看交付内容。请勿将凭证发给他人。</p>
+        <dl class="digital-facts">
+          <dt>订单号</dt><dd><code>{{ order.number }}</code></dd>
+          <dt>查单凭证</dt><dd><code class="digital-credential-token">{{ queryToken }}</code></dd>
+        </dl>
+        <div class="digital-actions">
+          <div>
+            <button type="button" class="button primary"
+              @click="copy('credentials', '订单号 ' + order.number + '\n查询凭证 ' + queryToken)">一键复制订单号与查单凭证</button>
+            <span v-if="copiedField === 'credentials'" class="digital-copy-note" role="status">{{ copyStatus }}</span>
+          </div>
+          <div>
+            <button type="button" class="button secondary" @click="copy('token', queryToken)">仅复制查单凭证</button>
+            <span v-if="copiedField === 'token'" class="digital-copy-note" role="status">{{ copyStatus }}</span>
+          </div>
+        </div>
+      </section>
 
       <OrderProgress v-if="order.status !== 'unpaid'" :order="order" :last-refresh="lastRefresh"
         :refresh-failed="refreshFailed" :polling="tracking.has(order.status)" />
@@ -209,20 +265,7 @@ async function copy(value: string) {
           {{ busy ? '正在提交…' : '我已支付' }}
         </button>
       </div>
-      <div v-else-if="order.status === 'delivered'" class="digital-delivery">
-        <label v-if="order.deliverySecret">交付内容
-          <textarea readonly :value="order.deliverySecret" rows="4" @focus="($event.target as HTMLTextAreaElement).select()" />
-        </label>
-        <button v-if="order.deliverySecret" type="button" class="button primary" @click="copy(order.deliverySecret)">复制卡密</button>
-        <p v-if="order.maskedRecipient">充值账号 {{ order.maskedRecipient }}</p>
-        <p v-if="order.deliveryNote" class="digital-pre">{{ order.deliveryNote }}</p>
-        <details v-if="order.usageGuide" class="digital-guide-details">
-          <summary>使用说明</summary>
-          <DigitalGuideView v-if="parsedGuide" :guide="parsedGuide" :sticky-nav="false" compact />
-          <p v-else class="digital-pre">{{ order.usageGuide }}</p>
-        </details>
-      </div>
-      <div v-else class="digital-progress">
+      <div v-else-if="order.status !== 'delivered'" class="digital-progress">
         <p v-if="order.status === 'paid_pending_confirm'">已提交付款信息，店主核实到账后开始发货。</p>
         <p v-else-if="order.status === 'cancelled' && order.closeKind !== 'refunded'">若已完成转账，请联系店主核对。</p>
         <p v-else-if="order.status === 'refund_pending'">请留意原付款渠道的退款状态。</p>
@@ -241,16 +284,10 @@ async function copy(value: string) {
         <button type="button" class="button secondary" :disabled="busy" @click="resolvePayment('payment-issue')">提交反馈</button>
       </details>
       <p v-if="issueStatus" role="status">{{ issueStatus }}</p>
-      <details v-if="queryToken" class="digital-token">
-        <summary>保存游客查单凭证</summary>
-        <label>查询凭证 <input :value="queryToken" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
-        <button type="button" class="button secondary"
-          @click="copy('订单号 ' + order.number + '\n查询凭证 ' + queryToken)">复制查单信息</button>
-      </details>
-      <p v-if="copyStatus" class="digital-muted" role="status">{{ copyStatus }}</p>
       <div v-if="order.contactWechat" class="digital-actions">
         <span>客服微信 {{ order.contactWechat }}</span>
-        <button type="button" class="button secondary" @click="copy(order.contactWechat)">复制客服微信</button>
+        <button type="button" class="button secondary" @click="copy('wechat', order.contactWechat)">复制客服微信</button>
+        <span v-if="copiedField === 'wechat'" class="digital-muted" role="status">{{ copyStatus }}</span>
       </div>
     </template>
   </section>
