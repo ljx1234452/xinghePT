@@ -1,9 +1,13 @@
 package com.commerceai.order;
 
 import com.commerceai.platform.PlatformService;
+import com.commerceai.security.PublicOrderLimit;
 import java.security.Principal;
 import java.util.List;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -18,10 +22,12 @@ class PublicDigitalOrderController {
     private static final String TOKEN = "X-Guest-Query-Token";
     private final DigitalOrders orders;
     private final PlatformService platform;
+    private final PublicOrderLimit.LookupFailures lookupFailures;
 
-    PublicDigitalOrderController(DigitalOrders orders, PlatformService platform) {
+    PublicDigitalOrderController(DigitalOrders orders, PlatformService platform, PublicOrderLimit.LookupFailures lookupFailures) {
         this.orders = orders;
         this.platform = platform;
+        this.lookupFailures = lookupFailures;
     }
 
     @GetMapping("/api/public/shops/{shopId}/payment-info")
@@ -34,6 +40,23 @@ class PublicDigitalOrderController {
     @PostMapping("/api/public/orders")
     ResponseEntity<DigitalOrders.BuyerView> place(@RequestBody DigitalOrders.Place request) {
         return noStore(orders.place(null, request));
+    }
+
+    @PostMapping(PublicOrderLimit.LOOKUP_PATH)
+    ResponseEntity<?> lookup(@RequestBody DigitalOrders.Lookup request) {
+        String number = request.orderNumber();
+        if (number != null) {
+            long minute = lookupFailures.reserve(number);
+            if (minute < 0) return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .cacheControl(CacheControl.noStore()).header(HttpHeaders.RETRY_AFTER, "60").build();
+            var result = orders.guestProgress(request);
+            if (result.isPresent()) {
+                lookupFailures.releaseSuccessful(number, minute);
+                return noStore(result.get());
+            }
+        }
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).cacheControl(CacheControl.noStore())
+                .body(ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, "未查到对应的游客数字订单。"));
     }
 
     @GetMapping("/api/public/orders/{number}")

@@ -45,6 +45,12 @@ export interface BuyerOrder {
   merchantViewedAt: string | null; closedAt: string | null; closeKind: OrderCloseKind | null; cancelReason: string | null
 }
 
+export interface PublicOrderLookupView {
+  orderNumber: string; status: DigitalStatus; productTitle: string; variantName: string
+  quantity: number; totalCents: number; createdAt: string; paidReportedAt: string | null
+  confirmedAt: string | null; deliveredAt: string | null; canViewSecretWithGuestToken: boolean
+}
+
 export interface MerchantOrder {
   number: string; shopId: string; productId: string; itemName: string; variantName: string; quantity: number
   totalCents: number; status: DigitalStatus; paymentChannel: PaymentChannel; buyerPhone: string
@@ -147,7 +153,16 @@ export function placeOrder(input: PlaceOrder, session?: SessionCsrf) {
   return request<BuyerOrder>(session ? '/api/customer/digital-orders' : '/api/public/orders', write('POST', input, session))
 }
 
-export const customerOrders = (signal?: AbortSignal) => request<BuyerOrder[]>('/api/customer/digital-orders', { signal })
+export const listMyDigitalOrders = (signal?: AbortSignal) => request<BuyerOrder[]>('/api/customer/digital-orders', { signal })
+
+export function lookupGuestProgress(input: { orderNumber: string; phone: string; shopSlug?: string }, signal?: AbortSignal) {
+  return request<PublicOrderLookupView>('/api/public/orders/lookup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+    signal,
+  })
+}
 
 export function buyerOrder(number: string, token?: string, signal?: AbortSignal) {
   const path = token ? '/api/public/orders/' : '/api/customer/digital-orders/'

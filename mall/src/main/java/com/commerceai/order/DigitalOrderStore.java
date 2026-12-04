@@ -6,6 +6,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -44,6 +45,28 @@ class DigitalOrderStore {
 
     List<Row> orders(String scope, Object... args) {
         return jdbc.query(ORDERS + " " + scope, this::map, args);
+    }
+
+    Optional<PublicOrderLookupView> guestProgress(String number, String phone, String shop) {
+        String sql = """
+                SELECT o.number, o.status, i.item_name, i.variant_name, i.quantity, o.total_cents,
+                       o.created_at, o.buyer_marked_paid_at, o.confirmed_paid_at, o.delivered_at,
+                       (o.status = 'delivered' AND o.delivery_kind = 'card_secret'
+                        AND o.guest_query_token_hash IS NOT NULL AND o.delivery_secret IS NOT NULL) AS can_view_secret
+                FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
+                WHERE o.order_type = 'digital' AND o.customer_id IS NULL AND o.number = ? AND o.buyer_phone = ?
+                """;
+        if (shop != null) sql += " AND o.shop_id = ?";
+        // Bind directly so JDBC template parameter tracing cannot log the buyer's lookup inputs.
+        return jdbc.query(sql, statement -> {
+            statement.setString(1, number);
+            statement.setString(2, phone);
+            if (shop != null) statement.setString(3, shop);
+        }, (row, index) -> new PublicOrderLookupView(row.getString("number"),
+                row.getString("status"), row.getString("item_name"), row.getString("variant_name"),
+                row.getInt("quantity"), row.getLong("total_cents"), instant(row, "created_at"),
+                instant(row, "buyer_marked_paid_at"), instant(row, "confirmed_paid_at"),
+                instant(row, "delivered_at"), row.getBoolean("can_view_secret"))).stream().findFirst();
     }
 
     private Row map(ResultSet row, int index) throws SQLException {

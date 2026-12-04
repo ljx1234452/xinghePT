@@ -12,7 +12,7 @@ import CustomerAddressBook from './CustomerAddressBook.vue'
 import CustomerAfterSales from './CustomerAfterSales.vue'
 import OrderCheckout from './OrderCheckout.vue'
 import OrderDetails from './OrderDetails.vue'
-import OrderDirectory from './OrderDirectory.vue'
+import CustomerOrderLists from './CustomerOrderLists.vue'
 import ShoppingCart from './ShoppingCart.vue'
 import SupportWorkspace from './SupportWorkspace.vue'
 import CustomerHeader from './CustomerHeader.vue'
@@ -21,6 +21,7 @@ import * as api from './live-api'
 import { clearPendingCart, readPendingCart, saveCartNotice, type CartDraft } from './cart-resume'
 import { loadPublicProduct, loadPublicShops } from '../design-p0/live-api'
 import { readRoute, readShopFilters, shopHref } from '../design-p0/routes'
+import { orderHref } from '../digital/api'
 import type { CartItem, CartSelection, CheckoutRequest, CheckoutResult, Customer, OrderAction, OrderView, SavedAddress, Variant } from './model'
 
 const params = new URLSearchParams(window.location.search)
@@ -43,13 +44,19 @@ const hash = shallowRef(window.location.hash)
 // 解析当前 Hash 子视图状态（如 #cart-checkout/:shopId/:itemIds 或 #orders/:orderNumber）
 const route = computed(() => {
   const [view, key, ids] = hash.value.slice(1).split('/')
-  return { checkout: view === 'checkout' || view === 'cart-checkout', cartShop: view === 'cart-checkout' ? key ?? '' : '',
-    ids: ids?.split(',') ?? [], cart: view === 'cart', adding: view === 'add-to-cart', addresses: view === 'addresses', support: view === 'support', order: view === 'orders' ? key ?? '' : '' }
+  const checkout = view === 'checkout' || view === 'cart-checkout'
+  const cart = view === 'cart'
+  const adding = view === 'add-to-cart'
+  const addresses = view === 'addresses'
+  const support = view === 'support'
+  const order = view === 'orders' ? key ?? '' : ''
+  const kind: 'digital' | 'physical' | undefined = !key && (view === 'digital' || view === 'physical') ? view : undefined
+  return { checkout, cart, adding, addresses, support, order, list: !checkout && !cart && !adding && !addresses && !support && !order,
+    cartShop: view === 'cart-checkout' ? key ?? '' : '', ids: ids?.split(',') ?? [], kind }
 })
 const customer = shallowRef<api.CustomerSession | null>(null)
 const pendingCart = shallowRef<CartDraft>()
 const active = shallowRef<OrderView>()
-const orders = shallowRef<OrderView[]>([])
 const quote = shallowRef<{ item: { shopId: string; shopName: string; name: string }; option: Variant; cartItems?: CartItem[] }>()
 const returnCheckout = shallowRef(productId && shop ? '#checkout' : undefined)
 const addressBook = shallowRef<{ entries: SavedAddress[]; unavailable: boolean }>({ entries: [], unavailable: false })
@@ -115,10 +122,6 @@ async function reload() {
     if (request !== sequence) return
     customer.value = viewer
     if (!viewer) return
-    if (storefrontReturn && hash.value === '#orders') {
-      window.location.replace(storefrontReturn)
-      return
-    }
     if (current.adding) {
       // 未登录加购续传：登录成功后自动将 sessionStorage 中的待加购草稿写入服务端，随后跳回原商品详情页展示横幅
       if (pending) {
@@ -138,9 +141,6 @@ async function reload() {
     } else if (current.order) {
       const result = await api.loadOrder('customer', current.order)
       if (request === sequence) active.value = result
-    } else if (!current.addresses && !current.cart && !current.support) {
-      const result = await api.listOrders('customer')
-      if (request === sequence) orders.value = result
     }
   } catch (cause) {
     if (request === sequence) error.value = explanation(cause)
@@ -154,6 +154,11 @@ async function authenticate(input: Customer & { password: string }, register: bo
   return undefined
 }
 
+function signedIn() {
+  if (storefrontReturn && hash.value === '#orders') window.location.replace(storefrontReturn)
+  else void reload()
+}
+
 async function signOut() {
   if (!customer.value || signingOut.value) return
   signingOut.value = true
@@ -164,7 +169,6 @@ async function signOut() {
     customer.value = null
     error.value = ''
     message.value = ''
-    orders.value = []
     active.value = undefined
     quote.value = undefined
     addressBook.value = { entries: [], unavailable: false }
@@ -230,8 +234,10 @@ async function apply(action: OrderAction) {
 }
 
 function sync() {
+  const fromList = route.value.list
   if (route.value.checkout) returnCheckout.value = hash.value
   hash.value = window.location.hash
+  if (fromList && route.value.list) return
   void reload()
   void nextTick(() => { window.scrollTo(0, 0); stage.value?.focus({ preventScroll: true }) })
 }
@@ -244,7 +250,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
 </script>
 
 <template>
-  <CustomerHeader :store-href="shopLink" customer-pages="" :messages-enabled="!!customer"
+  <CustomerHeader :store-href="shopLink" customer-pages="" :messages-enabled="!!customer" :order-query-href="orderHref(undefined, shop)"
     :current="route.support ? 'messages' : route.cart || route.cartShop ? 'cart' : route.addresses ? 'addresses' : route.checkout || route.adding ? undefined : 'orders'">
     <template v-if="customer">
       <span class="customer-header-name" :title="customer.nickname">{{ customer.nickname }}</span>
@@ -261,7 +267,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
       <a class="text" :href="route.cartShop ? '#cart' : route.checkout || route.adding ? productLink : listLink">{{ route.adding ? '返回修改' : '返回' }}</a>
     </section>
     <CustomerAuth v-else-if="!customer" :next="storefrontReturn && hash === '#orders' ? (source.kind === 'shop' && source.id ? 'product' : 'shop') : route.support ? 'support' : route.adding ? 'add-to-cart' : route.checkout ? 'checkout' : route.addresses ? 'addresses' : route.cart ? 'cart' : 'orders'" :authenticate="authenticate"
-      @signed-in="reload" @back="backToProduct" />
+      @signed-in="signedIn" @back="backToProduct" />
     <SupportWorkspace v-else-if="route.support" role="customer" :session="customer" :initial-entry="initialSupport" :shop-entry="shopAssistant" />
     <CustomerAddressBook v-else-if="route.addresses" :session="customer" :checkout-link="returnCheckout" />
     <ShoppingCart v-else-if="route.cart" :session="customer" @checkout="checkoutCart" />
@@ -272,10 +278,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
       <OrderDetails :key="active.number" :order="active" role="customer" :apply="apply" :contact-href="shopAssistantHref(active.shopId, 'order', active.number)" @back="backToList" />
       <CustomerAfterSales v-if="active.status === 'shipped' || active.status === 'completed'" :key="'after-sales-' + active.number" :order="active" :session="customer" :focused-ticket="focusedTicket" />
     </template>
-    <template v-else>
-      <a class="text" href="/digital.html#mine">查看我的数字订单</a>
-      <OrderDirectory role="customer" :orders="orders" @open="open" @browse="backToShop" />
-    </template>
+    <CustomerOrderLists v-else-if="route.list" :kind="route.kind" :shop="shop" @open="open" @browse="backToShop" />
   </main>
 </template>
 

@@ -140,6 +140,11 @@ public class SecurityConfig {
     }
 
     @Bean
+    PublicOrderLimit.LookupFailures publicOrderLookupFailures() {
+        return new PublicOrderLimit.LookupFailures();
+    }
+
+    @Bean
     @Order(3)
     SecurityFilterChain digitalPublicSecurity(HttpSecurity http) throws Exception {
         return http.securityMatcher("/api/public/**")

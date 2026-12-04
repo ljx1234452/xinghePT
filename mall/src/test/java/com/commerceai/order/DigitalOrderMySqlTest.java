@@ -8,6 +8,7 @@ import com.jayway.jsonpath.JsonPath;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -67,6 +68,8 @@ class DigitalOrderMySqlTest {
     private static final String TOKEN_HEADER = "X-Guest-Query-Token";
     private static final String TOKEN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     private static final String PUBLIC = "/api/public/orders";
+    private static final String LOOKUP = PUBLIC + "/lookup";
+    private static final String TEST_PHONE = "13800000000";
     private static final AtomicInteger NEXT_IP = new AtomicInteger();
     private final String guestAddress = "192.0.2." + (1 + NEXT_IP.getAndIncrement());
 
@@ -136,6 +139,109 @@ class DigitalOrderMySqlTest {
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.deliverySecret").value("test-card"))
                 .andExpect(jsonPath("$.upstreamTradeNo").doesNotExist());
+    }
+
+    @Test
+    void guestProgressReturnsOnlyTheReadOnlyProjectionAndUniformNotFound() throws Exception {
+        String buyer = "buyer-" + UUID.randomUUID().toString().substring(0, 12);
+        accounts.register(buyer, "测试买家", "local-fixture-password");
+        var buyerSession = user(accounts.loadUserByUsername(buyer));
+        var product = product("manual", "card_secret", null);
+        String guest = number(place(order(product, "{}")));
+        String bound = number(mvc.perform(post("/api/customer/digital-orders").with(buyerSession).with(csrf().asHeader())
+                .contentType(MediaType.APPLICATION_JSON).content(order(product, "{}"))));
+        String physical = number(mvc.perform(post("/api/customer/digital-orders").with(buyerSession).with(csrf().asHeader())
+                .contentType(MediaType.APPLICATION_JSON).content(order(product, "{}"))));
+        jdbc.update("""
+                UPDATE mall_order SET order_type = 'physical', status = 'pending', recipient = '合成收件人', address = '测试地址'
+                WHERE number = ?
+                """, physical);
+
+        var unpaid = lookup(guest, TEST_PHONE, null, guestAddress)
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.status").value("unpaid"))
+                .andExpect(jsonPath("$.canViewSecretWithGuestToken").value(false))
+                .andReturn().getResponse();
+        assertThat(json.readTree(unpaid.getContentAsString()).propertyNames()).containsExactlyInAnyOrder(
+                "orderNumber", "status", "productTitle", "variantName", "quantity", "totalCents", "createdAt",
+                "paidReportedAt", "confirmedAt", "deliveredAt", "canViewSecretWithGuestToken");
+
+        var missing = lookup(UUID.randomUUID().toString(), TEST_PHONE, null, guestAddress)
+                .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"))
+                .andReturn().getResponse().getContentAsString();
+        for (var result : List.of(
+                lookup(guest, "13800000001", null, guestAddress), lookup(bound, TEST_PHONE, null, guestAddress),
+                lookup(physical, TEST_PHONE, null, guestAddress), lookup(guest, TEST_PHONE, "b", guestAddress))) {
+            var response = result.andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"))
+                    .andReturn().getResponse();
+            assertThat(response.getContentAsString()).isEqualTo(missing);
+        }
+
+        jdbc.update("""
+                UPDATE mall_order SET status = 'delivered', buyer_marked_paid_at = CURRENT_TIMESTAMP(6),
+                    confirmed_paid_at = CURRENT_TIMESTAMP(6), delivered_at = CURRENT_TIMESTAMP(6),
+                    delivery_secret = 'synthetic-secret', delivery_note = 'synthetic-note',
+                    buyer_inputs_json = '{"email":"synthetic@example.invalid"}' WHERE number = ?
+                """, guest);
+        var delivered = lookup(guest.toUpperCase(Locale.ROOT), TEST_PHONE, "a", guestAddress)
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.orderNumber").value(guest)).andExpect(jsonPath("$.status").value("delivered"))
+                .andExpect(jsonPath("$.productTitle").value("数字商品测试")).andExpect(jsonPath("$.variantName").value("月付"))
+                .andExpect(jsonPath("$.quantity").value(1)).andExpect(jsonPath("$.totalCents").value(2990))
+                .andExpect(jsonPath("$.canViewSecretWithGuestToken").value(true))
+                .andExpect(jsonPath("$.paidReportedAt").isString()).andExpect(jsonPath("$.confirmedAt").isString())
+                .andExpect(jsonPath("$.deliveredAt").isString()).andReturn().getResponse();
+        assertThat(json.readTree(delivered.getContentAsString()).propertyNames())
+                .containsExactlyInAnyOrderElementsOf(json.readTree(unpaid.getContentAsString()).propertyNames());
+        assertThat(delivered.getContentAsString()).doesNotContain("synthetic-", "synthetic@", "test-qr");
+
+        mvc.perform(get(PUBLIC + "/{number}", guest).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.deliverySecret").value("synthetic-secret"));
+        mvc.perform(post(LOOKUP).with(guestIp()).contentType(MediaType.APPLICATION_JSON).content("{"))
+                .andExpect(status().isBadRequest()).andExpect(header().string("Cache-Control", "no-store"));
+    }
+
+    @Test
+    void progressLookupDoesNotAuthorizeExistingWrites() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String guest = number(place(order(product, "{}")));
+        lookup(guest, TEST_PHONE, "a", guestAddress).andExpect(status().isOk());
+        mvc.perform(post(PUBLIC + "/{number}/mark-paid", guest).with(guestIp()))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(PUBLIC + "/{number}/switch-payment-qr", guest).with(guestIp())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                                {"qrId":"synthetic-qr","noDebit":true}
+                                """)).andExpect(status().isNotFound());
+        mvc.perform(post(PUBLIC + "/{number}/payment-issue", guest).with(guestIp())
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                                {"qrId":"synthetic-qr","reason":"failed"}
+                                """)).andExpect(status().isNotFound());
+        mvc.perform(post("/api/customer/orders/{number}/cancel", guest).with(csrf().asHeader()))
+                .andExpect(status().isUnauthorized());
+        assertThat(jdbc.queryForObject("SELECT status FROM mall_order WHERE number = ?", String.class, guest))
+                .isEqualTo("unpaid");
+        marked(guest);
+    }
+
+    @Test
+    void lookupLimitsCanonicalOrderAcrossIpsAndKeepsPlacementAvailable() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String guest = number(place(order(product, "{}")));
+        for (int i = 0; i < 6; i++) {
+            lookup(guest, TEST_PHONE, "a", guestAddress).andExpect(status().isOk());
+        }
+        for (int i = 0; i < 5; i++) {
+            lookup(guest, "13800000001", "a", "198.51.100." + (i + 1)).andExpect(status().isNotFound());
+        }
+        lookup(" " + guest.toUpperCase(Locale.ROOT) + " ", TEST_PHONE, "b", "198.51.100.6")
+                .andExpect(status().isTooManyRequests()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Retry-After", "60"));
+        for (int i = 0; i < 4; i++) {
+            lookup(UUID.randomUUID().toString(), TEST_PHONE, "a", guestAddress).andExpect(status().isNotFound());
+        }
+        lookup(UUID.randomUUID().toString(), TEST_PHONE, "a", guestAddress)
+                .andExpect(status().isTooManyRequests()).andExpect(header().string("Cache-Control", "no-store"));
+        place(order(product, "{}")).andExpect(status().isOk());
     }
 
     @Test
@@ -881,6 +987,14 @@ class DigitalOrderMySqlTest {
 
     private ResultActions place(String body) throws Exception {
         return mvc.perform(post(PUBLIC).with(guestIp()).contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
+    private ResultActions lookup(String number, String phone, String shop, String address) throws Exception {
+        var payload = json.createObjectNode().put("orderNumber", number).put("phone", phone);
+        if (shop != null) payload.put("shopSlug", shop);
+        return mvc.perform(post(LOOKUP)
+                .with(request -> { request.setRemoteAddr(address); return request; })
+                .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(payload)));
     }
 
     private void marked(String number) throws Exception {

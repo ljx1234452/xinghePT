@@ -12,8 +12,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,6 +28,8 @@ import static com.commerceai.order.DigitalShopSettings.bad;
 
 @Service
 class DigitalOrders {
+    private static final Pattern ORDER_NUMBER =
+            Pattern.compile("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}");
     private static final java.time.format.DateTimeFormatter PAYMENT_TIME = java.time.format.DateTimeFormatter
             .ofPattern("yyyy-MM-dd HH:mm:ss").withZone(PaymentReceipts.RECEIPT_ZONE);
 
@@ -280,6 +284,25 @@ class DigitalOrders {
         if ("unpaid".equals(order.status())) store.cancel(order, "expired", null);
     }
 
+    Optional<PublicOrderLookupView> guestProgress(Lookup input) {
+        if (input.orderNumber() == null || input.phone() == null || !input.phone().matches("1[0-9]{10}")
+                || input.shopSlug() != null && !input.shopSlug().matches("[a-z0-9-]{1,32}")) {
+            return Optional.empty();
+        }
+        return store.guestProgress(input.orderNumber(), input.phone(), input.shopSlug());
+    }
+
+    record Lookup(String orderNumber, String phone, String shopSlug) {
+        Lookup {
+            if (orderNumber != null) orderNumber = orderNumber.strip();
+            orderNumber = validOrderNumber(orderNumber) ? UUID.fromString(orderNumber).toString() : null;
+            if (phone != null) phone = phone.strip();
+        }
+
+        @Override
+        public String toString() { return "Lookup[redacted]"; }
+    }
+
     private BuyerView buyerView(DigitalOrderStore.Row order) {
         var payment = settings.get(order.shop());
         String qr = null;
@@ -356,9 +379,13 @@ class DigitalOrders {
     }
 
     static String uuid(String value, String label) {
-        if (value == null || !value.matches("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"))
+        if (!validOrderNumber(value))
             throw bad(label + "无效");
         return UUID.fromString(value).toString();
+    }
+
+    private static boolean validOrderNumber(String value) {
+        return value != null && ORDER_NUMBER.matcher(value).matches();
     }
 
     private static String mask(String value) {

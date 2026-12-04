@@ -9,8 +9,8 @@ import { computed, reactive, shallowRef, useId } from 'vue'
 import OrderDateFilter from './OrderDateFilter.vue'
 import { amount, dateKey, dateTime, orderItems, orderStatusText, orderTotal, statusLabels, statuses, waitingForCancelApproval, type OrderView, type OrderStatus, type Role } from './model'
 
-const { role, orders, loading = false, error = '', workspace = false } = defineProps<{
-  role: Role; orders: OrderView[]; loading?: boolean; error?: string; workspace?: boolean
+const { role, orders, loading = false, error = '', workspace = false, showHeading = true } = defineProps<{
+  role: Role; orders: OrderView[]; loading?: boolean; error?: string; workspace?: boolean; showHeading?: boolean
 }>()
 const emit = defineEmits<{ open: [order: OrderView]; browse: []; retry: [] }>()
 const customer = computed(() => role === 'customer')
@@ -89,7 +89,7 @@ function openSearchResult(event?: KeyboardEvent) {
 </script>
 
 <template>
-  <header :class="workspace ? 'list-heading' : 'heading'">
+  <header v-if="showHeading" :class="workspace ? 'list-heading' : 'heading'">
     <h1>{{ customer ? '我的订单' : workspace ? '订单列表' : '订单管理' }}</h1>
     <div v-if="workspace && !customer" class="order-shortcuts">
       <button class="button secondary order-pending-shortcut" type="button" :disabled="loading || !!error"

@@ -4,6 +4,8 @@ import { copyText } from '../copy-text'
 import { formatPrice } from '../format-price'
 import { getCustomerSession } from '../order-design/live-api'
 import { buyerOrder, channelNames, markPaid, message, paymentAction, paymentIssueNames, statusLabels, type BuyerOrder, type PaymentIssue } from './api'
+import { parseDigitalGuide } from './digital-guide'
+import DigitalGuideView from './DigitalGuideView.vue'
 import OrderProgress from './OrderProgress.vue'
 import { useNightReviewTime } from './platform-notice'
 import './digital.css'
@@ -12,6 +14,7 @@ const props = defineProps<{ orderNumber: string; queryToken?: string; initial?: 
 const emit = defineEmits<{ loaded: [order: BuyerOrder] }>()
 const night = useNightReviewTime()
 const order = shallowRef<BuyerOrder>()
+const parsedGuide = computed(() => parseDigitalGuide(order.value?.usageGuide))
 const lastRefresh = shallowRef<Date>()
 const refreshFailed = shallowRef(false)
 const error = shallowRef('')
@@ -213,7 +216,11 @@ async function copy(value: string) {
         <button v-if="order.deliverySecret" type="button" class="button primary" @click="copy(order.deliverySecret)">复制卡密</button>
         <p v-if="order.maskedRecipient">充值账号 {{ order.maskedRecipient }}</p>
         <p v-if="order.deliveryNote" class="digital-pre">{{ order.deliveryNote }}</p>
-        <details v-if="order.usageGuide"><summary>使用说明</summary><p class="digital-pre">{{ order.usageGuide }}</p></details>
+        <details v-if="order.usageGuide" class="digital-guide-details">
+          <summary>使用说明</summary>
+          <DigitalGuideView v-if="parsedGuide" :guide="parsedGuide" :sticky-nav="false" compact />
+          <p v-else class="digital-pre">{{ order.usageGuide }}</p>
+        </details>
       </div>
       <div v-else class="digital-progress">
         <p v-if="order.status === 'paid_pending_confirm'">已提交付款信息，店主核实到账后开始发货。</p>

@@ -1,0 +1,127 @@
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import DigitalOrdersPage from '../src/digital/DigitalOrdersPage.vue'
+import { buyerOrder, deferred, firstNumber, progressOrder, reply, secondNumber, testPhone, testToken } from './digital-fixtures'
+
+const lookup = '/api/public/orders/lookup'
+
+enableAutoUnmount(afterEach)
+beforeEach(() => {
+  localStorage.clear()
+  sessionStorage.clear()
+  window.history.replaceState(null, '', '/digital.html?shop=a')
+})
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+async function fillAndQuery(wrapper: ReturnType<typeof mount<typeof DigitalOrdersPage>>, number = firstNumber) {
+  await wrapper.get('input[maxlength="36"]').setValue(number)
+  await wrapper.get('input[type="tel"]').setValue(testPhone)
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+}
+
+it('makes one POST per progress query with no additional network activity or receipt actions', async () => {
+  vi.useFakeTimers()
+  const fetch = vi.fn(async (_path: string, _init?: RequestInit) => reply(progressOrder()))
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = mount(DigitalOrdersPage, { attachTo: document.body })
+  expect(fetch).not.toHaveBeenCalled()
+  await fillAndQuery(wrapper)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  const [path, init] = fetch.mock.calls[0]
+  expect(path).toBe(lookup)
+  expect(init?.method).toBe('POST')
+  expect(init?.cache).toBe('no-store')
+  expect(JSON.parse(String(init?.body))).toEqual({ orderNumber: firstNumber, phone: testPhone, shopSlug: 'a' })
+  const card = wrapper.get('.digital-lookup-result')
+  expect(card.text()).toContain('已交付')
+  expect(card.findAll('time')).toHaveLength(4)
+  expect(card.findAll('button').map(button => button.text())).toEqual(['使用游客查询凭证'])
+  expect(wrapper.find('.digital-receipt, img, textarea').exists()).toBe(false)
+  await vi.advanceTimersByTimeAsync(120_000)
+  await card.get('button').trigger('click')
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+  expect((wrapper.get('input[maxlength="36"]').element as HTMLInputElement).value).toBe(firstNumber)
+  expect(document.activeElement).toBe(wrapper.get('input[maxlength="43"]').element)
+  expect(fetch).toHaveBeenCalledTimes(1)
+})
+
+it('clears stale results immediately when a new order is entered or a query fails', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(reply(progressOrder()))
+    .mockResolvedValueOnce(reply({ detail: 'server-specific detail' }, 404))
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = mount(DigitalOrdersPage)
+  await fillAndQuery(wrapper)
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(true)
+  await wrapper.get('input[maxlength="36"]').setValue(secondNumber)
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.get('[role=alert]').text()).toBe('未查到对应的游客数字订单。若下单时已登录账号，请登录后前往「我的订单」查看；若为游客下单且丢失查询凭证，请联系客服人工核验。')
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+
+it('ignores out-of-order successes and an in-flight result after exit even if abort is ignored', async () => {
+  const first = deferred<Response>()
+  const last = deferred<Response>()
+  const fetch = vi.fn()
+    .mockReturnValueOnce(first.promise)
+    .mockResolvedValueOnce(reply(progressOrder({ orderNumber: secondNumber, productTitle: '最新查询' })))
+    .mockReturnValueOnce(last.promise)
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = mount(DigitalOrdersPage)
+  await fillAndQuery(wrapper)
+  await fillAndQuery(wrapper, secondNumber)
+  expect(fetch.mock.calls[0][1].signal.aborted).toBe(true)
+  first.resolve(reply(progressOrder({ productTitle: '过期响应' })))
+  await flushPromises()
+  expect(wrapper.get('.digital-lookup-result').text()).toContain('最新查询')
+  expect(wrapper.text()).not.toContain('过期响应')
+  await wrapper.get('form').trigger('submit')
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+  const exit = wrapper.findAll('button').find(button => button.text() === '结束查询')!
+  await exit.trigger('click')
+  last.resolve(reply(progressOrder()))
+  await flushPromises()
+  expect(fetch.mock.calls[2][1].signal.aborted).toBe(true)
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+  expect((wrapper.get('input[type="tel"]').element as HTMLInputElement).value).toBe('')
+  expect(fetch.mock.calls.map(([path, init]) => [path, init.method])).toEqual(Array(3).fill([lookup, 'POST']))
+})
+
+it('discards a late lookup when navigating away and preserves the legacy customer list', async () => {
+  const pending = deferred<Response>()
+  const fetch = vi.fn((path: string) => path === lookup ? pending.promise : Promise.resolve(reply([buyerOrder()])))
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = mount(DigitalOrdersPage)
+  await fillAndQuery(wrapper)
+  window.history.replaceState(null, '', '/digital.html?shop=a#mine')
+  window.dispatchEvent(new HashChangeEvent('hashchange'))
+  pending.resolve(reply(progressOrder({ productTitle: '过期响应' })))
+  await flushPromises()
+  expect(wrapper.get('h1').text()).toBe('我的数字订单')
+  expect(wrapper.get('.digital-list a').attributes('href')).toBe('/digital.html?shop=a#order/' + firstNumber)
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual([lookup, '/api/customer/digital-orders'])
+})
+
+it('keeps full guest detail behind explicit credential submission', async () => {
+  const fetch = vi.fn(async (_path: string, _init?: RequestInit) => reply(buyerOrder()))
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = mount(DigitalOrdersPage)
+  await wrapper.get('button[aria-pressed="false"]').trigger('click')
+  await wrapper.get('input[maxlength="36"]').setValue(firstNumber)
+  await wrapper.get('input[maxlength="43"]').setValue(testToken)
+  expect(fetch).not.toHaveBeenCalled()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(fetch.mock.calls[0][0]).toBe('/api/public/orders/' + firstNumber)
+  expect(fetch.mock.calls[0][1]?.headers).toEqual({ 'X-Guest-Query-Token': testToken })
+  expect(wrapper.get('textarea').element.value).toBe('synthetic-secret')
+  expect(wrapper.find('.digital-lookup-result').exists()).toBe(false)
+})

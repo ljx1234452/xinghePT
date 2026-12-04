@@ -1,15 +1,50 @@
 <script setup lang="ts">
-import { shallowRef } from 'vue'
+import { computed, onUnmounted, shallowRef, useId } from 'vue'
 import { copyText } from '../copy-text'
 import type { DigitalGuideV1 } from './digital-guide'
 
-defineProps<{
+const props = withDefaults(defineProps<{
   guide: DigitalGuideV1
   supportHref?: string
-}>()
+  stickyNav?: boolean
+  compact?: boolean
+}>(), { stickyNav: true, compact: false })
+
+const prefix = useId()
+const sections = computed(() => props.guide.sections.map((section, index) => ({
+  ...section, anchor: `guide-section-${prefix}-${index + 1}`,
+})))
+const overview = computed(() => {
+  if (!props.guide.overview) return
+  const anchorsById = new Map<string, string[]>()
+  for (const section of sections.value) {
+    const anchors = anchorsById.get(section.id) ?? []
+    anchors.push(section.anchor)
+    anchorsById.set(section.id, anchors)
+  }
+  const occurrences = new Map<string, number>()
+  const items = props.guide.overview.items.map(item => {
+    const occurrence = occurrences.get(item.anchor) ?? 0
+    occurrences.set(item.anchor, occurrence + 1)
+    // Repeated overview references follow sections in document order.
+    const anchors = anchorsById.get(item.anchor)
+    return { ...item, target: anchors?.[occurrence] ?? anchors?.[0] }
+  })
+  return { title: props.guide.overview.title, items }
+})
+const safeSupportHref = computed(() => {
+  const href = props.supportHref?.trim()
+  if (!href || /[\\\u0000-\u001f\u007f]/.test(href)) return
+  if (href.startsWith('/') && !href.startsWith('//')) return href
+  if (!/^https?:\/\//i.test(href)) return
+  try {
+    return new URL(href).href
+  } catch { return undefined }
+})
 
 const copiedKey = shallowRef<string>()
 let copyTimer: ReturnType<typeof setTimeout> | undefined
+onUnmounted(() => clearTimeout(copyTimer))
 
 const iconGlyph: Record<'check' | 'cross' | 'warn' | 'info', string> = {
   check: '✅',
@@ -18,9 +53,11 @@ const iconGlyph: Record<'check' | 'cross' | 'warn' | 'info', string> = {
   info: '📌',
 }
 
-function jumpTo(id: string) {
-  const el = document.getElementById(`guide-section-${id}`)
-  el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+function jumpTo(anchor?: string) {
+  if (!anchor) return
+  const el = document.getElementById(anchor)
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  el?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' })
 }
 
 async function copyTemplate(key: string, text: string) {
@@ -33,29 +70,30 @@ async function copyTemplate(key: string, text: string) {
 </script>
 
 <template>
-  <div class="dg-root">
-    <nav v-if="guide.sections.length > 1" class="dg-sticky-nav" aria-label="商品详情导航">
+  <div class="dg-root" :class="{ 'dg-compact': compact }">
+    <nav v-if="stickyNav && sections.length > 1" class="dg-sticky-nav" aria-label="商品详情导航">
       <button
-        v-for="section in guide.sections"
-        :key="section.id"
+        v-for="section in sections"
+        :key="section.anchor"
         type="button"
         class="dg-nav-pill"
         :class="`tone-${section.tone || 'blue'}`"
-        @click="jumpTo(section.id)"
+        @click="jumpTo(section.anchor)"
       >
         <span v-if="section.badge" class="dg-nav-badge">{{ section.badge }}</span>
         <span>{{ section.title }}</span>
       </button>
     </nav>
 
-    <section v-if="guide.overview" class="dg-overview">
-      <h3 class="dg-overview-title">{{ guide.overview.title }}</h3>
+    <section v-if="overview" class="dg-overview">
+      <h3 class="dg-overview-title">{{ overview.title }}</h3>
       <ul class="dg-overview-list">
-        <li v-for="item in guide.overview.items" :key="item.anchor">
-          <button type="button" class="dg-overview-btn" @click="jumpTo(item.anchor)">
+        <li v-for="(item, index) in overview.items" :key="index">
+          <component :is="item.target ? 'button' : 'div'" :type="item.target ? 'button' : undefined"
+            class="dg-overview-btn" @click="jumpTo(item.target)">
             <span class="dg-overview-badge" :class="`tone-${item.tone || 'neutral'}`">{{ item.badge }} {{ item.label }}</span>
             <span class="dg-overview-summary">{{ item.summary }}</span>
-          </button>
+          </component>
         </li>
       </ul>
     </section>
@@ -76,9 +114,9 @@ async function copyTemplate(key: string, text: string) {
     </div>
 
     <section
-      v-for="section in guide.sections"
-      :id="`guide-section-${section.id}`"
-      :key="section.id"
+      v-for="section in sections"
+      :id="section.anchor"
+      :key="section.anchor"
       class="dg-section"
     >
       <header class="dg-banner" :class="`tone-${section.tone || 'blue'}`">
@@ -116,9 +154,9 @@ async function copyTemplate(key: string, text: string) {
               <button
                 type="button"
                 class="dg-copy-btn"
-                @click="copyTemplate(`${section.id}-${bIndex}`, block.template)"
+                @click="copyTemplate(`${section.anchor}-${bIndex}`, block.template)"
               >
-                {{ copiedKey === `${section.id}-${bIndex}` ? '已复制' : '复制格式' }}
+                {{ copiedKey === `${section.anchor}-${bIndex}` ? '已复制' : '复制格式' }}
               </button>
             </div>
             <ul v-if="block.notes?.length" class="dg-bullets">
@@ -175,15 +213,18 @@ async function copyTemplate(key: string, text: string) {
       </div>
     </section>
 
-    <footer v-if="supportHref" class="dg-support-footer">
+    <footer v-if="safeSupportHref" class="dg-support-footer">
       <span>仍有疑问或需要协助？</span>
-      <a class="button secondary" :href="supportHref">联系本店客服</a>
+      <a class="button secondary" :href="safeSupportHref">联系本店客服</a>
     </footer>
   </div>
 </template>
 
 <style scoped>
 .dg-root { display: grid; gap: 1.25rem; min-width: 0; max-width: 100%; color: #162746; }
+.dg-compact { gap: .85rem; overflow-wrap: anywhere; }
+.dg-compact :is(.dg-overview, .dg-banner, .dg-card, .dg-alert) { padding: .7rem .8rem; }
+.dg-compact .dg-section { scroll-margin-top: 1rem; }
 
 .dg-sticky-nav {
   position: sticky;
@@ -244,7 +285,8 @@ async function copyTemplate(key: string, text: string) {
   font: inherit;
   cursor: pointer;
 }
-.dg-overview-btn:hover { background: #e9eff7; }
+button.dg-overview-btn:hover { background: #e9eff7; }
+div.dg-overview-btn { cursor: default; }
 .dg-overview-badge {
   display: inline-flex;
   align-items: center;
