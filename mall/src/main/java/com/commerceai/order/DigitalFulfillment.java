@@ -290,7 +290,8 @@ class DigitalFulfillment {
         jdbc.update("""
                 UPDATE mall_order SET status = 'fulfill_failed', upstream_status = ?, upstream_error = ?,
                     upstream_next_check_at = NULL,
-                    stock_reserve_state = IF(stock_reserve_source = 'upstream' AND ? IN ('rejected','not_charged','refunded'), 'released', stock_reserve_state)
+                    stock_reserve_state = IF(stock_reserve_source = 'upstream' AND stock_reserve_state = 'reserved'
+                        AND ? IN ('rejected','not_charged','refunded'), 'released', stock_reserve_state)
                 WHERE number = ?
                 """, status, reason, status, order.number());
         if (Set.of("rejected", "not_charged", "refunded").contains(status))

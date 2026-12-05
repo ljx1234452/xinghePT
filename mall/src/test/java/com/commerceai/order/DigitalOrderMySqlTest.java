@@ -29,10 +29,14 @@ import org.springframework.test.context.event.ApplicationEvents;
 import org.springframework.test.context.event.RecordApplicationEvents;
 import org.springframework.test.context.transaction.TestTransaction;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static com.commerceai.security.SecurityFixtures.merchant;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,6 +82,7 @@ class DigitalOrderMySqlTest {
 
     @Autowired private MockMvc mvc;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private PlatformTransactionManager transactions;
     @Autowired private ProductService products;
     @Autowired private UpstreamScheduler scheduler;
     @Autowired private FixedPaymentQr paymentQr;
@@ -88,6 +93,7 @@ class DigitalOrderMySqlTest {
     @Autowired private MonitorNotifications notifications;
     @Autowired private tools.jackson.databind.json.JsonMapper json;
     @MockitoBean private AiviphaoClient upstream;
+    @MockitoSpyBean private FixedPaymentQr fixedQrSpy;
     @MockitoBean private MerchantNotifyService notify;
 
     @BeforeEach
@@ -434,6 +440,33 @@ class DigitalOrderMySqlTest {
     }
 
     @Test
+    void upstreamDirectoryStockRequiresAnEnabledBindingAndLocalModesForSharedCards() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String variant = product.variants().getFirst().id();
+        importCards("{\"productId\":\"" + product.id() + "\",\"cards\":\"unsupported-shared-card\"}").andExpect(status().isOk());
+        digitalStore.recalculateProduct("a", product.id());
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isZero();
+        String sku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, variant);
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 3)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isEqualTo(3);
+        when(upstream.availableFor("a")).thenReturn(false);
+        digitalStore.recalculateProduct("a", product.id());
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isZero();
+        assertThat(jdbc.queryForObject("SELECT status FROM local_card_key WHERE product_id = ?", String.class, product.id())).isEqualTo("available");
+
+        when(upstream.availableFor("a")).thenReturn(true);
+        var unbound = product("local_then_upstream", "card_secret", null, null);
+        String unboundVariant = unbound.variants().getFirst().id();
+        String unboundSku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, unboundVariant);
+        assertThat(digitalStore.syncUpstreamStock("a", unbound.id(), unboundVariant, "UP-CODE", "通用", unboundSku, 7)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, unboundVariant)).isZero();
+        importCards("{\"productId\":\"" + unbound.id() + "\",\"cards\":\"only-local-route\"}").andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, unboundVariant)).isEqualTo(1);
+    }
+
+    @Test
     void sameUpstreamSkuAcrossVariantsSharesOneReservedBudget() throws Exception {
         var first = new CreateProductRequest.VariantRequest(null, "月付 A", new BigDecimal("29.90"), 99, "",
                 "标准质保", "", "upstream_api", "card_secret", "UP-CODE", "通用", "{\"时长\":\"月付\"}", null);
@@ -441,15 +474,100 @@ class DigitalOrderMySqlTest {
                 "标准质保", "", "upstream_api", "card_secret", "UP-CODE", "通用", "{\"时长\":\"月付\"}", null);
         Product product = products.create("a", new CreateProductRequest("共享上游库存", null, null, true, "", "",
                 List.of(first, second), "digital", "AI 会员", "标准质保", "使用说明", "upstream_api"));
-        when(upstream.inventoryForOrder(any(), any(), any(), any())).thenReturn(json.readTree("{\"count\":1}"));
+        var probeEntered = new CountDownLatch(1);
+        var releaseProbe = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            probeEntered.countDown();
+            if (!releaseProbe.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("probe gate timed out");
+            return json.readTree("{\"count\":1}");
+        }).when(upstream).inventoryForOrder(any(), any(), any(), any());
         var body1 = (tools.jackson.databind.node.ObjectNode) json.readTree(order(product, "{}")).deepCopy();
         body1.put("variantId", product.variants().get(0).id());
         var body2 = (tools.jackson.databind.node.ObjectNode) json.readTree(order(product, "{}")).deepCopy();
         body2.put("variantId", product.variants().get(1).id());
-        place(json.writeValueAsString(body1)).andExpect(status().isOk());
-        place(json.writeValueAsString(body2)).andExpect(status().isConflict());
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var start = new CountDownLatch(1);
+            var requestsStarted = new CountDownLatch(2);
+            var submissions = List.of(json.writeValueAsString(body1), json.writeValueAsString(body2)).stream()
+                    .map(body -> executor.submit(() -> {
+                        requestsStarted.countDown();
+                        if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("placements did not start");
+                        return place(body).andReturn().getResponse().getStatus();
+                    })).toList();
+            assertThat(requestsStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(probeEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            Thread.sleep(100);
+            releaseProbe.countDown();
+            var results = submissions.stream().map(future -> {
+                try { return future.get(15, TimeUnit.SECONDS); }
+                catch (Exception error) { throw new IllegalStateException(error); }
+            }).toList();
+            assertThat(results).containsExactlyInAnyOrder(200, 409);
+        }
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order_line WHERE product_id = ?", Integer.class, product.id())).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT COUNT(DISTINCT stock_reserve_binding_key) FROM mall_order WHERE shop_id = 'a' AND stock_reserve_source = 'upstream' AND number IN (SELECT order_number FROM mall_order_line WHERE product_id = ?)", Integer.class, product.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number WHERE i.product_id = ? AND o.legacy_qr_url IS NOT NULL", Integer.class, product.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order WHERE shop_id='a' AND stock_reserve_source='upstream' AND number IN (SELECT order_number FROM mall_order_line WHERE product_id=?) AND stock_reserve_state='reserved'", Integer.class, product.id())).isEqualTo(1);
+        cleanLocalFirstFixture(product);
+    }
+
+    @Test
+    void localFirstPreflightCannotFallBackToAnUnprobedStaleUpstreamSnapshot() throws Exception {
+        var product = product("local_then_upstream", "card_secret", null);
+        String variant = product.variants().getFirst().id();
+        String sku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, variant);
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 8)).isTrue();
+        importCards("{\"productId\":\"" + product.id() + "\",\"cards\":\"last-local-card\"}").andExpect(status().isOk());
+        String qr = createFixedQr("local race", 2990);
+        verifyQr(qr);
+        var body1 = order(product, "{}");
+        var body2 = order(product, "{}");
+        var assignmentEntered = new CountDownLatch(1);
+        var releaseAssignment = new CountDownLatch(1);
+        var assignments = new AtomicInteger();
+        org.mockito.Mockito.doAnswer(call -> {
+            if (assignments.incrementAndGet() == 1) {
+                assignmentEntered.countDown();
+                if (!releaseAssignment.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("payment assignment gate timed out");
+            }
+            return call.callRealMethod();
+        }).when(fixedQrSpy).assign(any(), any());
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var start = new CountDownLatch(1);
+            var requestsStarted = new CountDownLatch(2);
+            var submissions = List.of(body1, body2).stream().map(body -> executor.submit(() -> {
+                requestsStarted.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("placements did not start");
+                return place(body).andReturn().getResponse().getStatus();
+            })).toList();
+            assertThat(requestsStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(assignmentEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            Thread.sleep(150);
+            releaseAssignment.countDown();
+            var results = submissions.stream().map(future -> {
+                try { return future.get(15, TimeUnit.SECONDS); }
+                catch (Exception error) { throw new IllegalStateException(error); }
+            }).toList();
+            assertThat(results).containsExactlyInAnyOrder(200, 409);
+        } finally {
+            releaseAssignment.countDown();
+            org.mockito.Mockito.reset(fixedQrSpy);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order_line WHERE product_id = ?", Integer.class, product.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM local_card_key WHERE product_id = ? AND status='reserved'", Integer.class, product.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(8);
+        assertThat(jdbc.queryForList("SELECT stock FROM product_variant WHERE product_id = ?", Integer.class, product.id())).containsOnly(8);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order o JOIN mall_order_line i ON i.order_number=o.number WHERE i.product_id=? AND o.payment_qr_id = ?", Integer.class, product.id(), qr)).isEqualTo(1);
+        verify(upstream, times(0)).inventoryForOrder(any(), any(), any(), any());
+        cleanLocalFirstFixture(product);
+        jdbc.update("DELETE FROM payment_qr_attempt WHERE qr_id = ?", qr);
+        jdbc.update("DELETE FROM shop_payment_qr WHERE id = ?", qr);
     }
 
     @Test
@@ -521,10 +639,28 @@ class DigitalOrderMySqlTest {
     }
 
     @Test
+    void explicitUpstreamShortagePersistsZeroAndNeverAllocatesPayment() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String variant = product.variants().getFirst().id();
+        when(upstream.inventoryForOrder(any(), any(), any(), any())).thenReturn(json.readTree("{\"count\":0}"));
+        String request = order(product, "{}");
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        place(request).andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
+        assertThat(jdbc.queryForObject("SELECT upstream_stock_snapshot FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
+        assertThat(jdbc.queryForObject("SELECT upstream_stock_checked_at IS NOT NULL FROM product_variant WHERE id = ?", Boolean.class, variant)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order_line WHERE product_id = ?", Integer.class, product.id())).isZero();
+        verify(upstream, times(1)).inventoryForOrder(any(), any(), any(), any());
+        cleanLocalFirstFixture(product);
+    }
+
+    @Test
     void latePositiveStockSampleCannotOverwriteNewerZeroAndRebindRejectsOldProbe() throws Exception {
         var product = product("upstream_api", "card_secret", null);
         String variant = product.variants().getFirst().id();
         String sku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, variant);
+        long bindingGeneration = jdbc.queryForObject("SELECT upstream_binding_version FROM product_variant WHERE id = ?", Long.class, variant);
         Instant older = Instant.now().minusSeconds(10);
         Instant newer = Instant.now();
         TestTransaction.flagForCommit();
@@ -537,7 +673,14 @@ class DigitalOrderMySqlTest {
         products.update("a", product.id(), new CreateProductRequest("数字商品测试", null, null, true, "", "", List.of(update),
                 "digital", "AI 会员", "标准质保", "使用说明", "upstream_api"));
         assertThat(jdbc.queryForObject("SELECT upstream_stock_snapshot IS NULL FROM product_variant WHERE id = ?", Boolean.class, variant)).isTrue();
-        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 4, Instant.now())).isFalse();
+        var reboundBack = new CreateProductRequest.VariantRequest(variant, "月付", new BigDecimal("29.90"), 99, "",
+                "标准质保", "特价", "upstream_api", "card_secret", "UP-CODE", "通用", sku, null);
+        products.update("a", product.id(), new CreateProductRequest("数字商品测试", null, null, true, "", "", List.of(reboundBack),
+                "digital", "AI 会员", "标准质保", "使用说明", "upstream_api"));
+        assertThat(jdbc.queryForObject("SELECT upstream_binding_version FROM product_variant WHERE id = ?", Long.class, variant))
+                .isGreaterThan(bindingGeneration);
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 4,
+                Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS), bindingGeneration)).isFalse();
         cleanLocalFirstFixture(product);
     }
 
@@ -1098,6 +1241,66 @@ class DigitalOrderMySqlTest {
         assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 1)).isTrue();
         assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(1);
         cleanLocalFirstFixture(product, order);
+    }
+
+    @Test
+    void closingConsumedUpstreamOrderKeepsItsReservationUntilTheStockSampleCatchesUp() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        when(upstream.inventoryForOrder(any(), any(), any(), any())).thenReturn(json.readTree("{\"count\":4}"));
+        String number = number(place(order(product, "{}")));
+        String variant = product.variants().getFirst().id();
+        jdbc.update("UPDATE mall_order SET status='delivering', upstream_trade_no='fixture-trade', stock_reserve_state='consumed_upstream' WHERE number=?", number);
+        var active = digitalStore.lock("a", number);
+        digitalStore.cancel(active, "merchant_cancelled", "close after upstream accepted");
+        assertThat(jdbc.queryForObject("SELECT stock_reserve_state FROM mall_order WHERE number = ?", String.class, number))
+                .isEqualTo("consumed_upstream");
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isEqualTo(3);
+        String sku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, variant);
+        assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 3)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT stock_reserve_state FROM mall_order WHERE number = ?", String.class, number))
+                .isEqualTo("consumed_upstream");
+    }
+
+    @Test
+    void upstreamRefreshAndCloseRaceCompletesWithOrderThenProductLocking() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        when(upstream.inventoryForOrder(any(), any(), any(), any())).thenReturn(json.readTree("{\"count\":4}"));
+        String number = number(place(order(product, "{}")));
+        jdbc.update("UPDATE mall_order SET status='delivering', upstream_trade_no='fixture-trade', stock_reserve_state='consumed_upstream' WHERE number=?", number);
+        String variant = product.variants().getFirst().id();
+        String sku = jdbc.queryForObject("SELECT upstream_sku_json FROM product_variant WHERE id = ?", String.class, variant);
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        var tx = new TransactionTemplate(transactions);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        var orderLocked = new CountDownLatch(1);
+        var releaseClose = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var close = executor.submit(() -> tx.executeWithoutResult(status -> {
+                var row = digitalStore.lock("a", number);
+                orderLocked.countDown();
+                try {
+                    if (!releaseClose.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("close gate timed out");
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(error);
+                }
+                digitalStore.cancel(row, "merchant_cancelled", "race close");
+            }));
+            assertThat(orderLocked.await(5, TimeUnit.SECONDS)).isTrue();
+            var refresh = executor.submit(() -> digitalStore.syncUpstreamStock("a", product.id(), variant,
+                    "UP-CODE", "通用", sku, 3, Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)));
+            assertThat(refresh.get(10, TimeUnit.SECONDS)).isTrue();
+            releaseClose.countDown();
+            close.get(10, TimeUnit.SECONDS);
+        } finally {
+            releaseClose.countDown();
+        }
+        assertThat(jdbc.queryForObject("SELECT status FROM mall_order WHERE number = ?", String.class, number)).isEqualTo("cancelled");
+        assertThat(jdbc.queryForObject("SELECT stock_reserve_state FROM mall_order WHERE number = ?", String.class, number)).isEqualTo("consumed_upstream");
+        assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isEqualTo(3);
+        cleanLocalFirstFixture(product, number);
     }
 
     @Test

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -92,11 +93,11 @@ class DigitalOrders {
         boolean replay = customer == null
                 ? Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM mall_order WHERE order_type = 'digital' AND shop_id = ? AND guest_query_token_hash = ? AND request_id = ?)", Boolean.class, shop, guestHash, request))
                 : Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM mall_order WHERE order_type = 'digital' AND customer_id = ? AND request_id = ?)", Boolean.class, customer, request));
-        if (!replay) probeForOrder(input, shop);
-        return placeTx.execute(status -> placeInTransaction(customer, input));
+        DigitalOrderStore.ProbeEvidence evidence = replay ? null : probeForOrder(input, shop);
+        return placeTx.execute(status -> placeInTransaction(customer, input, evidence));
     }
 
-    private BuyerView placeInTransaction(String customer, Place input) {
+    private BuyerView placeInTransaction(String customer, Place input, DigitalOrderStore.ProbeEvidence evidence) {
         String request = uuid(input.requestId(), "订单请求编号");
         String productId = uuid(input.productId(), "商品编号");
         String variantId = uuid(input.variantId(), "规格编号");
@@ -178,21 +179,21 @@ class DigitalOrders {
                 INSERT INTO mall_order_line (order_number, line_number, product_id, variant_id, shop_name,
                     item_name, variant_name, price_cents, quantity) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """, number, productId, variantId, shopName, product.name(), variant.name(), variant.price(), quantity);
-        store.reduceStock(shopId, productId, variantId, number, quantity);
+        store.reduceStock(shopId, productId, variantId, number, quantity, evidence);
         return buyerView(store.lock(shopId, number));
     }
 
-    private void probeForOrder(Place input, String shop) {
+    private DigitalOrderStore.ProbeEvidence probeForOrder(Place input, String shop) {
         String product = uuid(input.productId(), "商品编号");
         String variant = uuid(input.variantId(), "规格编号");
         var target = jdbc.query("""
-                SELECT v.delivery_mode, v.upstream_code, v.upstream_race, v.upstream_sku_json
+                SELECT v.delivery_mode, v.upstream_code, v.upstream_race, v.upstream_sku_json, v.upstream_binding_version
                 FROM product p JOIN product_variant v ON v.product_id = p.id
                 WHERE p.tenant_id = ? AND p.id = ? AND v.id = ? AND p.published = TRUE AND p.product_type = 'digital'
-                """, (row, index) -> new ProbeTarget(row.getString(1), row.getString(2), row.getString(3), row.getString(4)),
+                """, (row, index) -> new ProbeTarget(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getLong(5)),
                 shop, product, variant).stream().findFirst().orElseThrow(DigitalOrders::notFound);
         String mode = target.mode();
-        if (!Set.of("upstream_api", "local_then_upstream", "local_pool").contains(mode)) return;
+        if (!Set.of("upstream_api", "local_then_upstream", "local_pool").contains(mode)) return null;
         int local = 0;
         if ("local_pool".equals(mode) || "local_then_upstream".equals(mode)) {
             local = jdbc.queryForObject("""
@@ -202,9 +203,9 @@ class DigitalOrders {
         }
         if ("local_pool".equals(mode)) {
             if (local < input.quantity()) throw conflict("本地库存不足，请调整购买数量");
-            return;
+            return null;
         }
-        if ("local_then_upstream".equals(mode) && local >= input.quantity()) return;
+        if ("local_then_upstream".equals(mode) && local >= input.quantity()) return null;
         if (target.code() == null || target.code().isBlank() || !upstream.availableFor(shop))
             throw conflict("上游库存暂不可用，请稍后重试");
         String race = target.race();
@@ -212,9 +213,13 @@ class DigitalOrders {
         String skuKey = json.writeValueAsString(sku);
         String probeKey = upstream.account() + "|" + target.code() + "|" + Objects.toString(race, "") + "|" + skuKey;
         ProbeValue probe = singleFlightInventory(probeKey, target.code(), race, sku);
-        if (!store.syncUpstreamStock(shop, product, variant, target.code(), race, target.sku(), probe.count(), probe.sampledAt()))
+        var evidence = probe.count() == 0
+                ? store.syncOrderNoStock(shop, product, variant, target.code(), race, target.sku(), target.bindingVersion(), probe.sampledAt())
+                : store.syncOrderProbe(shop, product, variant, target.code(), race, target.sku(), target.bindingVersion(), probe.count(), probe.sampledAt());
+        if (evidence == null)
             throw conflict("商品上游绑定已变化，请刷新后重试");
         if (probe.count() < input.quantity()) throw conflict("上游库存不足，请调整数量");
+        return evidence;
     }
 
     private ProbeValue singleFlightInventory(String key, String code, String race, Map<String, String> sku) {
@@ -234,7 +239,8 @@ class DigitalOrders {
                 try {
                     lease = probeSlots.acquire();
                     if (lease == null) throw conflict("上游库存核验繁忙，请稍后重试");
-                    Instant sampledAt = Instant.now();
+                    Instant sampledAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                    flight.startedAt = sampledAt;
                     var response = upstream.inventoryForOrder(code, race, sku, Duration.ofSeconds(3));
                     String value = response.path("count").asString("");
                     if (!value.matches("[0-9]{1,10}")) throw conflict("上游库存暂不可确认，请稍后重试");
@@ -247,7 +253,7 @@ class DigitalOrders {
                 Thread.currentThread().interrupt();
                 flight.result.completeExceptionally(error);
             } catch (AiviphaoClient.Failure error) {
-                if (error.rejected()) flight.result.complete(new ProbeValue(0, Instant.now()));
+                if (error.emptyInventory()) flight.result.complete(new ProbeValue(0, flight.startedAt));
                 else flight.result.completeExceptionally(error);
             } catch (RuntimeException error) { flight.result.completeExceptionally(error); }
             finally { PROBES.remove(key, flight); }
@@ -260,9 +266,10 @@ class DigitalOrders {
     private static final class ProbeFlight {
         final CompletableFuture<ProbeValue> result = new CompletableFuture<>();
         final AtomicInteger waiters = new AtomicInteger();
+        volatile Instant startedAt;
     }
     private record ProbeValue(int count, Instant sampledAt) {}
-    private record ProbeTarget(String mode, String code, String race, String sku) {}
+    private record ProbeTarget(String mode, String code, String race, String sku, long bindingVersion) {}
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     void claim(String customer, String number, String token) {

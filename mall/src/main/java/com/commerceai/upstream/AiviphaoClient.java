@@ -125,7 +125,8 @@ public class AiviphaoClient {
                     boolean rejected = REJECTIONS.contains(message);
                     throw new Failure(rejected ? message : "上游未确认请求成功，请核对该订单", rejected);
                 }
-                throw new Failure(diagnostic(message), path.endsWith("/inventory") && EMPTY_INVENTORY.contains(message));
+                boolean emptyInventory = path.endsWith("/inventory") && EMPTY_INVENTORY.contains(message);
+                throw new Failure(diagnostic(message), emptyInventory, emptyInventory);
             }
             return envelope.path("data");
         } catch (InterruptedException error) {
@@ -171,12 +172,19 @@ public class AiviphaoClient {
 
     public static final class Failure extends RuntimeException {
         private final boolean rejected;
+        private final boolean emptyInventory;
 
         Failure(String message, boolean rejected) {
+            this(message, rejected, false);
+        }
+
+        Failure(String message, boolean rejected, boolean emptyInventory) {
             super(message);
             this.rejected = rejected;
+            this.emptyInventory = emptyInventory;
         }
 
         public boolean rejected() { return rejected; }
+        public boolean emptyInventory() { return emptyInventory; }
     }
 }

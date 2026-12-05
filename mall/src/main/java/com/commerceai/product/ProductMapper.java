@@ -186,7 +186,7 @@ public interface ProductMapper {
     void updateVariant(@Param("productId") String productId, @Param("variant") ProductVariant variant,
                        @Param("position") int position);
 
-    @Update("UPDATE product_variant SET upstream_stock_snapshot = NULL, upstream_stock_checked_at = NULL, upstream_stock_version = upstream_stock_version + 1 WHERE product_id = #{productId} AND id = #{variantId}")
+    @Update("UPDATE product_variant SET upstream_stock_snapshot = NULL, upstream_stock_checked_at = NULL, upstream_stock_version = upstream_stock_version + 1, upstream_binding_version = upstream_binding_version + 1 WHERE product_id = #{productId} AND id = #{variantId}")
     void invalidateUpstreamBinding(@Param("productId") String productId, @Param("variantId") String variantId);
 
     @Select("SELECT EXISTS (SELECT 1 FROM local_card_key WHERE shop_id = #{tenantId} AND product_id = #{productId} AND variant_id = #{variantId} AND status = 'available')")

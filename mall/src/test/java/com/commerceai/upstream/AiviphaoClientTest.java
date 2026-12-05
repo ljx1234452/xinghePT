@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.time.Duration;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -85,6 +86,24 @@ class AiviphaoClientTest {
         });
         assertThatThrownBy(() -> client.trade(order())).isInstanceOfSatisfying(AiviphaoClient.Failure.class,
                 failure -> assertThat(failure.rejected()).isFalse());
+    }
+
+    @Test
+    void distinguishesInventoryExhaustionFromAuthenticationAndUnknownErrors() {
+        var message = new AtomicReference<>("库存不足");
+        server.createContext("/shared/commodity/inventory", exchange -> respond(exchange,
+                "{\"code\":0,\"msg\":\"" + message.get() + "\"}"));
+        assertThatThrownBy(() -> client.inventoryForOrder("item", null, Map.of(), Duration.ofSeconds(2)))
+                .isInstanceOfSatisfying(AiviphaoClient.Failure.class, failure -> {
+                    assertThat(failure.rejected()).isTrue();
+                    assertThat(failure.emptyInventory()).isTrue();
+                });
+        message.set("签名失败");
+        assertThatThrownBy(() -> client.inventoryForOrder("item", null, Map.of(), Duration.ofSeconds(2)))
+                .isInstanceOfSatisfying(AiviphaoClient.Failure.class, failure -> {
+                    assertThat(failure.rejected()).isFalse();
+                    assertThat(failure.emptyInventory()).isFalse();
+                });
     }
 
     @Test

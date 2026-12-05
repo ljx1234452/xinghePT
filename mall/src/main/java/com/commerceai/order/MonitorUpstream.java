@@ -4,6 +4,7 @@ import com.commerceai.product.DigitalProductFields;
 import com.commerceai.upstream.AiviphaoClient;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -75,21 +76,21 @@ class MonitorUpstream {
 
     private SyncResult checkInventory(String shop, boolean updateStoreStock, boolean bounded) {
         var variants = jdbc.query("SELECT p.id, v.id, v.upstream_code, v.upstream_race, v.upstream_sku_json, " + BINDING
-                + " AS binding, v.delivery_mode " + BOUND
+                + " AS binding, v.delivery_mode, v.upstream_binding_version " + BOUND
                 + " ORDER BY i.checked_at, p.published DESC, v.id" + (bounded ? " LIMIT 24" : ""),
                 (row, index) -> new Variant(row.getString(1), row.getString(2), row.getString(3), row.getString(4),
-                        row.getString(5), row.getString(6), row.getString(7)), shop);
+                        row.getString(5), row.getString(6), row.getString(7), row.getLong(8)), shop);
         long deadline = System.nanoTime() + Duration.ofSeconds(25).toNanos();
         int synced = 0;
         int failed = 0;
         for (Variant variant : variants) {
             if (Thread.currentThread().isInterrupted() || (bounded && System.nanoTime() >= deadline)) break;
-            Instant sampledAt = Instant.now();
+            Instant sampledAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
             Integer count = inventoryCount(variant);
             recordInventory(shop, variant, count);
             boolean writeBack = updateStoreStock;
             if (count != null && (!writeBack || orders.syncUpstreamStock(shop, variant.product(), variant.id(),
-                    variant.code(), variant.race(), variant.sku(), count, sampledAt))) synced++;
+                    variant.code(), variant.race(), variant.sku(), count, sampledAt, variant.bindingVersion()))) synced++;
             else failed++;
         }
         return new SyncResult(synced, failed);
@@ -102,7 +103,7 @@ class MonitorUpstream {
             if (!count.matches("[0-9]{1,10}")) return null;
             return (int) Math.min(Long.parseLong(count), 999_999);
         } catch (AiviphaoClient.Failure failure) {
-            return failure.rejected() ? 0 : null;
+            return failure.emptyInventory() ? 0 : null;
         }
     }
 
@@ -140,5 +141,6 @@ class MonitorUpstream {
     record Connection(Instant checkedAt, Boolean ok, Integer durationMs, Long balanceCents, Instant balanceCheckedAt) {}
     record Inventory(String variant, String product, String name, Integer count, boolean checked, boolean fresh) {}
     record SyncResult(int synced, int failed) {}
-    private record Variant(String product, String id, String code, String race, String sku, String binding, String mode) {}
+    private record Variant(String product, String id, String code, String race, String sku, String binding, String mode,
+                           long bindingVersion) {}
 }
