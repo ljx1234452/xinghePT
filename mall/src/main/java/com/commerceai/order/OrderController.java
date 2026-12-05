@@ -49,7 +49,8 @@ public class OrderController {
     /** 获取当前已认证顾客的昵称与最新 CSRF 令牌。 */
     @GetMapping("/api/customer/session")
     public ResponseEntity<CustomerSession> customerSession(Principal principal, CsrfToken csrf) {
-        return noStore(new CustomerSession(accounts.nickname(principal.getName()),
+        String email = accounts.email(principal.getName());
+        return noStore(new CustomerSession(accounts.nickname(principal.getName()), email, maskEmail(email),
                 csrf.getHeaderName(), csrf.getParameterName(), csrf.getToken()));
     }
 
@@ -142,11 +143,17 @@ public class OrderController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(payload);
     }
 
+    private static String maskEmail(String email) {
+        if (email == null) return null;
+        int at = email.indexOf('@');
+        return at < 1 ? "***" : email.substring(0, 1) + "***" + email.substring(at);
+    }
+
     record Token(String csrfHeader, String csrfParameter, String csrfToken) {}
     record CancelRequest(String reason) {
         @Override public String toString() { return "CancelRequest[protected]"; }
     }
-    record CustomerSession(String nickname, String csrfHeader, String csrfParameter, String csrfToken) {}
+    record CustomerSession(String nickname, String email, String maskedEmail, String csrfHeader, String csrfParameter, String csrfToken) {}
     record Registration(String username, String nickname, String password) {
         @Override public String toString() { return "Registration[protected]"; }
     }

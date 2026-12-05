@@ -36,7 +36,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @EnabledIfEnvironmentVariable(named = "XINGHE_TEST_DB_PASSWORD", matches = ".+")
 @ActiveProfiles("demo")
 @SpringBootTest(properties = {
-        "spring.datasource.url=jdbc:mysql://127.0.0.1:${XINGHE_TEST_DB_PORT:3307}/xinghe_mall_test"
+        "spring.datasource.url=jdbc:mysql://${XINGHE_TEST_DB_HOST:127.0.0.1}:${XINGHE_TEST_DB_PORT:3307}/xinghe_mall_test"
                 + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true",
         "spring.datasource.username=xinghe_test",
         "spring.datasource.password=${XINGHE_TEST_DB_PASSWORD}",

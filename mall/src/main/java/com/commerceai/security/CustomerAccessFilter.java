@@ -22,6 +22,9 @@ final class CustomerAccessFilter extends OncePerRequestFilter {
     private static final PathPatternRequestMatcher.Builder PATHS = PathPatternRequestMatcher.withDefaults();
     static final PathPatternRequestMatcher CSRF = PATHS.matcher(HttpMethod.GET, "/api/customer/csrf");
     static final PathPatternRequestMatcher REGISTER = PATHS.matcher(HttpMethod.POST, "/api/customer/register");
+    static final PathPatternRequestMatcher CAPTCHA = PATHS.matcher(HttpMethod.GET, "/api/customer/auth/captcha");
+    static final PathPatternRequestMatcher EMAIL_SEND = PATHS.matcher(HttpMethod.POST, "/api/customer/auth/email/send");
+    static final PathPatternRequestMatcher EMAIL_VERIFY = PATHS.matcher(HttpMethod.POST, "/api/customer/auth/email/verify");
     private final ObjectProvider<CustomerAccounts> accounts;
 
     CustomerAccessFilter(ObjectProvider<CustomerAccounts> accounts) {
@@ -30,7 +33,14 @@ final class CustomerAccessFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return CSRF.matches(request) || REGISTER.matches(request);
+        String uri = request.getRequestURI();
+        String context = request.getContextPath();
+        String path = uri != null && context != null && uri.startsWith(context) ? uri.substring(context.length()) : uri;
+        boolean publicAuth = "/api/customer/auth/captcha".equals(path) && HttpMethod.GET.matches(request.getMethod())
+                || ("/api/customer/auth/email/send".equals(path) || "/api/customer/auth/email/verify".equals(path))
+                && HttpMethod.POST.matches(request.getMethod());
+        return CSRF.matches(request) || REGISTER.matches(request) || CAPTCHA.matches(request)
+                || EMAIL_SEND.matches(request) || EMAIL_VERIFY.matches(request) || publicAuth;
     }
 
     @Override

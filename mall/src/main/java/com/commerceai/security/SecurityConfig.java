@@ -20,6 +20,10 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.authentication.session.ChangeSessionIdAuthenticationStrategy;
+import org.springframework.security.web.authentication.session.CompositeSessionAuthenticationStrategy;
+import org.springframework.security.web.authentication.session.SessionAuthenticationStrategy;
+import org.springframework.security.web.csrf.CsrfAuthenticationStrategy;
 import org.springframework.security.web.authentication.SavedRequestAwareAuthenticationSuccessHandler;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.authentication.logout.HttpStatusReturningLogoutSuccessHandler;
@@ -110,7 +114,8 @@ public class SecurityConfig {
     @Bean
     @Order(2)
     SecurityFilterChain customerSecurity(HttpSecurity http, ObjectProvider<CustomerAccounts> customers,
-                                         PasswordEncoder passwords, ObjectProvider<RedisLoginAttempts> attempts) throws Exception {
+                                         PasswordEncoder passwords, ObjectProvider<RedisLoginAttempts> attempts,
+                                         SessionAuthenticationStrategy customerSessionAuthenticationStrategy) throws Exception {
         var paths = PathPatternRequestMatcher.withDefaults();
         var limit = new LoginLimitFilter(attempts, CUSTOMER_LOGIN, "customer");
         var provider = new DaoAuthenticationProvider(username -> {
@@ -124,9 +129,12 @@ public class SecurityConfig {
                 .authenticationManager(new ProviderManager(provider))
                 .securityContext(context -> context.securityContextRepository(scope.context()))
                 .csrf(csrf -> csrf.csrfTokenRepository(scope.csrf()))
-                .sessionManagement(session -> session.sessionFixation(fixation -> fixation.changeSessionId()))
-                .authorizeHttpRequests(auth -> auth.requestMatchers(CustomerAccessFilter.CSRF, CustomerAccessFilter.REGISTER)
-                        .permitAll().anyRequest().hasRole("CUSTOMER"))
+                .sessionManagement(session -> session.sessionAuthenticationStrategy(customerSessionAuthenticationStrategy))
+                .authorizeHttpRequests(auth -> auth.requestMatchers(CustomerAccessFilter.CSRF, CustomerAccessFilter.REGISTER).permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/customer/auth/captcha").permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.POST,
+                                "/api/customer/auth/email/send", "/api/customer/auth/email/verify").permitAll()
+                        .anyRequest().hasRole("CUSTOMER"))
                 .exceptionHandling(errors -> errors.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .requestCache(cache -> cache.disable())
                 .logout(logout -> logout.logoutUrl("/api/customer/logout").invalidateHttpSession(false)
@@ -137,6 +145,13 @@ public class SecurityConfig {
                 .addFilterBefore(limit, UsernamePasswordAuthenticationFilter.class)
                 .addFilterAfter(new CustomerAccessFilter(customers), AuthorizationFilter.class)
                 .build();
+    }
+
+    @Bean
+    SessionAuthenticationStrategy customerSessionAuthenticationStrategy() {
+        return new CompositeSessionAuthenticationStrategy(java.util.List.of(
+                new ChangeSessionIdAuthenticationStrategy(),
+                new CsrfAuthenticationStrategy(SessionScope.CUSTOMER.csrf())));
     }
 
     @Bean
