@@ -16,6 +16,7 @@ import CustomerOrderLists from './CustomerOrderLists.vue'
 import ShoppingCart from './ShoppingCart.vue'
 import SupportWorkspace from './SupportWorkspace.vue'
 import CustomerHeader from './CustomerHeader.vue'
+import CustomerAccountActions from './CustomerAccountActions.vue'
 import { shopAssistantHref, supportEntry } from './support'
 import * as api from './live-api'
 import { clearPendingCart, readPendingCart, saveCartNotice, type CartDraft } from './cart-resume'
@@ -159,6 +160,10 @@ function signedIn() {
   else void reload()
 }
 
+function emailBound(email: string, maskedEmail: string) {
+  if (customer.value) customer.value = { ...customer.value, email, maskedEmail }
+}
+
 async function signOut() {
   if (!customer.value || signingOut.value) return
   signingOut.value = true
@@ -254,6 +259,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
     :current="route.support ? 'messages' : route.cart || route.cartShop ? 'cart' : route.addresses ? 'addresses' : route.checkout || route.adding ? undefined : 'orders'">
     <template v-if="customer">
       <span class="customer-header-name" :title="customer.nickname">{{ customer.nickname }}</span>
+      <CustomerAccountActions :session="customer" binding @bound="emailBound" />
       <button type="button" aria-label="退出顾客账号" :disabled="signingOut" @click="signOut">退出</button>
     </template>
   </CustomerHeader>
@@ -266,7 +272,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
       <button v-if="!route.adding || pendingCart" type="button" class="button primary" @click="reload">{{ route.adding ? '重试加购' : '重试' }}</button>
       <a class="text" :href="route.cartShop ? '#cart' : route.checkout || route.adding ? productLink : listLink">{{ route.adding ? '返回修改' : '返回' }}</a>
     </section>
-    <CustomerAuth v-else-if="!customer" :next="storefrontReturn && hash === '#orders' ? (source.kind === 'shop' && source.id ? 'product' : 'shop') : route.support ? 'support' : route.adding ? 'add-to-cart' : route.checkout ? 'checkout' : route.addresses ? 'addresses' : route.cart ? 'cart' : 'orders'" :authenticate="authenticate"
+    <CustomerAuth v-else-if="!customer" email-otp :next="storefrontReturn && hash === '#orders' ? (source.kind === 'shop' && source.id ? 'product' : 'shop') : route.support ? 'support' : route.adding ? 'add-to-cart' : route.checkout ? 'checkout' : route.addresses ? 'addresses' : route.cart ? 'cart' : 'orders'" :authenticate="authenticate"
       @signed-in="signedIn" @back="backToProduct" />
     <SupportWorkspace v-else-if="route.support" role="customer" :session="customer" :initial-entry="initialSupport" :shop-entry="shopAssistant" />
     <CustomerAddressBook v-else-if="route.addresses" :session="customer" :checkout-link="returnCheckout" />
@@ -278,7 +284,7 @@ onUnmounted(() => { ++sequence; window.removeEventListener('hashchange', sync) }
       <OrderDetails :key="active.number" :order="active" role="customer" :apply="apply" :contact-href="shopAssistantHref(active.shopId, 'order', active.number)" @back="backToList" />
       <CustomerAfterSales v-if="active.status === 'shipped' || active.status === 'completed'" :key="'after-sales-' + active.number" :order="active" :session="customer" :focused-ticket="focusedTicket" />
     </template>
-    <CustomerOrderLists v-else-if="route.list" :kind="route.kind" :shop="shop" @open="open" @browse="backToShop" />
+    <CustomerOrderLists v-else-if="route.list && customer" :kind="route.kind" :shop="shop" :session="customer" @open="open" @browse="backToShop" />
   </main>
 </template>
 

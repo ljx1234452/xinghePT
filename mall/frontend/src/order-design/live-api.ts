@@ -8,7 +8,8 @@ import type { Address, CartAdd, CartItem, CartSelection, CheckoutRequest, OrderA
 import type { AfterSaleAction, AfterSaleApplication, AfterSaleTicket } from './after-sales'
 import type { SentSupportMessage, SupportPage, SupportRecipient, SupportSend, SupportThread } from './support'
 
-export type CustomerSession = SessionCsrf & { nickname: string }
+export type CustomerSession = SessionCsrf & { nickname: string; email: string | null; maskedEmail: string | null }
+export type EmailCaptcha = { challengeId: string; image: string }
 // 结构化业务请求异常：额外携带下单冲突时的最新单价（latestPrice/latestPrices）或剩余库存（available）供前端原地更新确认
 export class OrderRequestError extends Error {
   constructor(readonly status: number, message: string, readonly latestPrice?: number, readonly available?: number, readonly latestPrices?: Record<string, number>) {
@@ -22,6 +23,7 @@ async function checked(response: Response) {
   const problem = await response.json().catch(() => null) as { detail?: string; latestPrice?: number; available?: number; latestPrices?: Record<string, number> } | null
   throw new OrderRequestError(response.status, problem?.detail || ({
     401: '请重新登录后继续。', 403: '会话校验失败，请刷新页面后重试。', 404: '找不到该订单。',
+    429: '请求过于频繁，请稍后再试。',
   } as Record<number, string>)[response.status] || '请求失败，请重试。', problem?.latestPrice, problem?.available, problem?.latestPrices)
 }
 
@@ -58,6 +60,42 @@ export async function authenticate(input: { username: string; nickname: string; 
   const session = await getCustomerSession()
   if (!session) throw new Error('登录会话已失效，请重试。')
   return session
+}
+
+export async function fetchEmailCaptcha(signal?: AbortSignal) {
+  return json<EmailCaptcha>('/api/customer/auth/captcha', { signal })
+}
+
+async function customerCsrf() {
+  return json<SessionCsrf>('/api/customer/csrf')
+}
+
+export async function sendEmailLoginOtp(input: { email: string; captchaId: string; captchaAnswer: string }) {
+  const session = await customerCsrf()
+  return json<{ challengeId: string; cooldownSeconds: number }>('/api/customer/auth/email/send', write(session, input))
+}
+
+export async function verifyEmailLoginOtp(input: { email: string; challengeId: string; code: string }) {
+  const session = await customerCsrf()
+  const response = await checked(await fetch('/api/customer/auth/email/verify', write(session, input)))
+  // OTP verification rotates both the customer session ID and CSRF token; read the newly persisted context.
+  const current = await getCustomerSession()
+  if (!current) throw new Error('登录会话已失效，请重试。')
+  return current
+}
+
+export async function sendEmailBindOtp(session: CustomerSession, input: {
+  email: string; currentPassword: string; captchaId: string; captchaAnswer: string
+}) {
+  return json<{ challengeId: string; cooldownSeconds: number }>('/api/customer/email/bind/send', write(session, input))
+}
+
+export async function verifyEmailBindOtp(session: CustomerSession, input: { email: string; challengeId: string; code: string }) {
+  return json<{ email: string; maskedEmail: string }>('/api/customer/email/bind/verify', write(session, input))
+}
+
+export async function claimGuestDigitalOrder(session: CustomerSession, input: { orderNumber: string; guestQueryToken: string }) {
+  await checked(await fetch('/api/customer/digital-orders/claim', write(session, input)))
 }
 
 export async function signOut(session: CustomerSession) {

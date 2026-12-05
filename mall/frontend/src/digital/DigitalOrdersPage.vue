@@ -16,6 +16,7 @@ const mine = computed(() => hash.value === '#mine')
 const shop = new URLSearchParams(window.location.search).get('shop') || undefined
 const customerPages = '/orders.html' + (shop ? '?shop=' + encodeURIComponent(shop) : '')
 const myOrdersHref = customerPages + '#orders'
+const claimOrdersHref = customerPages + '#digital'
 watch(mine, value => { document.title = value ? '我的数字订单 · 星河商城' : '订单查询 · 星河商城' }, { immediate: true })
 const number = shallowRef('')
 const token = shallowRef('')
@@ -188,7 +189,7 @@ function forgetOrders() {
         <h1>我的数字订单</h1>
         <p v-if="loading" role="status">正在读取订单…</p>
         <p v-else-if="error" class="digital-error" role="alert">{{ error }}</p>
-        <p v-else-if="mustLogin"><a class="button primary" :href="myOrdersHref">登录顾客账号</a></p>
+        <p v-else-if="mustLogin"><a class="button primary" :href="myOrdersHref">邮箱验证码登录并查看订单</a></p>
         <p v-else-if="!orders.length">暂无数字订单。</p>
         <ul v-else class="digital-list">
           <li v-for="item in orders" :key="item.number">
@@ -230,7 +231,7 @@ function forgetOrders() {
           <button type="button" class="button" :class="{ primary: mode === 'credential' }" :aria-pressed="mode === 'credential'"
             @click="mode !== 'credential' && switchMode('credential')">凭证查订单 / 卡密</button>
         </div>
-        <p class="digital-muted">已登录账号下单？请前往<a :href="myOrdersHref">我的订单</a>。</p>
+        <p class="digital-muted">已登录账号下单？请前往<a :href="myOrdersHref">我的订单</a>；要认领游客订单，登录后在<a :href="claimOrdersHref">数字订单</a>输入订单号和游客查询凭证。</p>
         <form v-if="mode === 'progress'" class="digital-fields" @submit.prevent="queryProgress">
           <label>订单号 <input v-model="number" required maxlength="36" autocomplete="off" /></label>
           <label>下单手机号 <input v-model="phone" required type="tel" inputmode="numeric" pattern="1[0-9]{10}" maxlength="11" autocomplete="off" /></label>

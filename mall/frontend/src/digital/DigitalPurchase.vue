@@ -221,8 +221,8 @@ async function createOrder(selectedChannel: PaymentChannel, explicitGuest = fals
   <section v-if="!placed" class="digital-purchase" aria-labelledby="digital-purchase-heading">
     <h2 id="digital-purchase-heading">购买此规格</h2>
     <aside v-if="sessionState === 'guest'" class="digital-guest-login-tip">
-      <span>登录后可在账号中查看订单，也可以直接以游客身份购买。</span>
-      <a :href="loginHref">登录后购买</a>
+      <span>用邮箱验证码登录可自动保存本次订单。也可以继续以游客身份购买并保存查询凭证。</span>
+      <a :href="loginHref">邮箱验证码登录并购买</a>
     </aside>
     <aside v-if="identityChoice && (sessionState === 'unknown' || sessionState === 'loading')"
       class="digital-guest-login-tip" aria-label="选择下单身份">

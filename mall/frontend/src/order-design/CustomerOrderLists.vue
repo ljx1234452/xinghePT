@@ -3,12 +3,13 @@ import { computed, onMounted, onUnmounted, shallowRef, type ShallowRef } from 'v
 import { listMyDigitalOrders, orderHref, statusLabels, type BuyerOrder } from '../digital/api'
 import { formatPrice } from '../format-price'
 import OrderDirectory from './OrderDirectory.vue'
-import { listOrders } from './live-api'
+import CustomerAccountActions from './CustomerAccountActions.vue'
+import { listOrders, type CustomerSession } from './live-api'
 import { dateTime, type OrderView } from './model'
 
 type Kind = 'digital' | 'physical'
 type ListState<T> = { status: 'loading' | 'error' } | { status: 'ready'; items: T[] }
-const props = defineProps<{ kind?: Kind; shop?: string }>()
+const props = defineProps<{ kind?: Kind; shop?: string; session: CustomerSession }>()
 const emit = defineEmits<{ open: [OrderView]; browse: [] }>()
 const physical = shallowRef<ListState<OrderView>>({ status: 'loading' })
 const digital = shallowRef<ListState<BuyerOrder>>({ status: 'loading' })
@@ -79,6 +80,7 @@ onUnmounted(() => { mounted = false })
   <OrderDirectory v-else-if="active === 'physical' && physical.status === 'ready'" role="customer"
     :orders="physical.items" :show-heading="false" @open="emit('open', $event)" @browse="emit('browse')" />
   <section v-else aria-label="数字订单列表">
+    <CustomerAccountActions :session="session" claiming @claimed="reloadDigital" />
     <p class="subtle customer-order-limit">
       {{ digitalItems.length >= 100 ? '当前展示最近 100 条数字订单。' : '数字订单列表按下单时间展示此账号最近 100 条记录。' }}
       <template v-if="digitalItems.length >= 100">
