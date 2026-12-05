@@ -11,6 +11,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.context.annotation.Import;
 import org.springframework.web.server.ResponseStatusException;
@@ -25,6 +26,7 @@ import org.springframework.mock.web.MockHttpSession;
 import jakarta.servlet.http.Cookie;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.http.MediaType;
+import com.zaxxer.hikari.HikariDataSource;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
@@ -49,8 +51,10 @@ class CustomerOtpMySqlTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private CapturingSender sender;
     @Autowired private MockMvc mvc;
+    @Autowired private PlatformTransactionManager transactionManager;
+    @Autowired private javax.sql.DataSource dataSource;
 
-    @BeforeEach void reset() { sender.lastCode.set(null); }
+    @BeforeEach void reset() { sender.reset(); }
 
     @Test
     void otpIsPurposeAndEmailBoundAndCanOnlyBeConsumedOnce() {
@@ -63,6 +67,9 @@ class CustomerOtpMySqlTest {
         assertThat(answer).hasSize(64);
 
         var usable = captcha.issueForTest("127.0.0.1");
+        assertThat(captcha.consume(usable.challengeId(), usable.answer(), "127.0.0.1")).isTrue();
+        assertThat(captcha.consume(usable.challengeId(), usable.answer(), "127.0.0.1")).isFalse();
+        usable = captcha.issueForTest("127.0.0.1");
         var sent = otp.send(email, "login", usable.challengeId(), usable.answer(), "127.0.0.1", null, null);
         String code = sender.lastCode.get();
         assertThat(code).matches("[0-9]{6}");
@@ -82,16 +89,18 @@ class CustomerOtpMySqlTest {
         assertThat(accounts.email(created.getUsername())).isEqualTo(email);
         assertThat(jdbc.queryForObject("SELECT password_hash FROM customer_account WHERE email=?", String.class, email))
                 .startsWith("{bcrypt}");
+        assertThat(accounts.verifyCurrentPassword(created.getUsername(), accounts.principalVersion(created), "synthetic-password-42")).isFalse();
     }
 
     @Test
     void parallelFirstSendForSameEmailReservesOnlyOneQuotaRow() throws Exception {
         String email = email();
         var c1 = captcha.issueForTest("127.0.0.2"); var c2 = captcha.issueForTest("127.0.0.3");
+        var peer = peerService();
         var ready = new CountDownLatch(2); var start = new CountDownLatch(1);
         try (var pool = Executors.newFixedThreadPool(2)) {
-            var first = pool.submit(() -> { sendAfter(ready, start, email, c1.challengeId(), c1.answer(), "127.0.0.2"); return null; });
-            var second = pool.submit(() -> { sendAfter(ready, start, email, c2.challengeId(), c2.answer(), "127.0.0.3"); return null; });
+            var first = pool.submit(() -> { sendAfter(otp, ready, start, email, c1.challengeId(), c1.answer(), "127.0.0.2"); return null; });
+            var second = pool.submit(() -> { sendAfter(peer, ready, start, email, c2.challengeId(), c2.answer(), "127.0.0.3"); return null; });
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue(); start.countDown();
             int success = 0, limited = 0;
             for (var f : java.util.List.of(first, second)) {
@@ -111,10 +120,46 @@ class CustomerOtpMySqlTest {
         String email = email(); var c = captcha.issueForTest("127.0.0.4");
         var sent = otp.send(email, "login", c.challengeId(), c.answer(), "127.0.0.4", null, null);
         String wrong = "000000".equals(sender.lastCode.get()) ? "000001" : "000000";
-        for (int i = 0; i < 5; i++) assertThat(otp.consume(sent.challengeId(), email, "login", wrong, null, null, "127.0.0.4")).isFalse();
-        assertThat(otp.consume(sent.challengeId(), email, "login", sender.lastCode.get(), null, null, "127.0.0.4")).isFalse();
-        assertThat(jdbc.queryForObject("SELECT attempts FROM customer_email_otp WHERE id=?", Integer.class, sent.challengeId())).isEqualTo(5);
-        assertThat(jdbc.queryForObject("SELECT status FROM customer_email_otp WHERE id=?", String.class, sent.challengeId())).isEqualTo("locked");
+        for (int i = 0; i < 4; i++) assertThat(otp.consume(sent.challengeId(), email, "login", wrong, null, null, "127.0.0.4")).isFalse();
+        var peer = peerService();
+        boolean correctAccepted;
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var ready = new CountDownLatch(2); var start = new CountDownLatch(1);
+            var bad = pool.submit(() -> consumeAfter(otp, ready, start, sent.challengeId(), email, wrong));
+            var good = pool.submit(() -> consumeAfter(peer, ready, start, sent.challengeId(), email, sender.lastCode.get()));
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue(); start.countDown();
+            boolean badResult = bad.get(15, TimeUnit.SECONDS); correctAccepted = good.get(15, TimeUnit.SECONDS);
+            assertThat(badResult).isFalse();
+        } catch (Exception error) { throw new AssertionError(error); }
+        int attempts = jdbc.queryForObject("SELECT attempts FROM customer_email_otp WHERE id=?", Integer.class, sent.challengeId());
+        String status = jdbc.queryForObject("SELECT status FROM customer_email_otp WHERE id=?", String.class, sent.challengeId());
+        assertThat(status).isIn("locked", "consumed");
+        assertThat(attempts).isIn(4, 5);
+        assertThat(status.equals("locked")).isEqualTo(attempts == 5);
+        assertThat(correctAccepted).isEqualTo("consumed".equals(status));
+    }
+
+    @Test
+    void aResendSupersedesTheOldSamePurposeChallengeAndSmtpDoesNotHoldAConnection() throws Exception {
+        String email = email();
+        var firstCaptcha = captcha.issueForTest("127.0.0.5");
+        var first = otp.send(email, "login", firstCaptcha.challengeId(), firstCaptcha.answer(), "127.0.0.5", null, null);
+        String oldCode = sender.lastCode.get();
+        jdbc.update("UPDATE customer_email_quota SET last_sent_at=TIMESTAMPADD(SECOND,-61,NOW(6)) WHERE email=?", email);
+        var secondCaptcha = captcha.issueForTest("127.0.0.5");
+        sender.blockNext();
+        CountDownLatch senderRelease = sender.release;
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var sending = pool.submit(() -> otp.send(email, "login", secondCaptcha.challengeId(), secondCaptcha.answer(), "127.0.0.5", null, null));
+            assertThat(sender.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(((HikariDataSource) dataSource).getHikariPoolMXBean().getActiveConnections()).isZero();
+            assertThat(jdbc.queryForObject("SELECT 1", Integer.class)).isEqualTo(1);
+            senderRelease.countDown();
+            var second = sending.get(15, TimeUnit.SECONDS);
+            assertThat(otp.consume(first.challengeId(), email, "login", oldCode, null, null, "127.0.0.5")).isFalse();
+            assertThat(jdbc.queryForObject("SELECT status FROM customer_email_otp WHERE id=?", String.class, first.challengeId())).isEqualTo("superseded");
+            assertThat(second.challengeId()).isNotEqualTo(first.challengeId());
+        } finally { senderRelease.countDown(); }
     }
 
     @Test
@@ -157,6 +202,31 @@ class CustomerOtpMySqlTest {
         mvc.perform(get("/api/customer/session").cookie(rotatedSession))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.email").value(email));
+        String customerId = accounts.loadCustomerByEmail(email).getUsername();
+        jdbc.update("INSERT INTO customer_account_access (customer_id,enabled,session_version) VALUES (?,TRUE,1) "
+                + "ON DUPLICATE KEY UPDATE session_version=session_version+1", customerId);
+        mvc.perform(get("/api/customer/session").cookie(rotatedSession))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+    }
+
+    @Test
+    void emailOtpCannotAuthenticateAPlatformDisabledCustomer() throws Exception {
+        String email = email();
+        var customer = accounts.createEmailCustomer(email);
+        String customerId = customer.getUsername();
+        jdbc.update("INSERT INTO customer_account_access (customer_id,enabled,session_version) VALUES (?,FALSE,1)", customerId);
+        var image = captcha.issueForTest("127.0.0.9");
+        var sent = otp.send(email, "login", image.challengeId(), image.answer(), "127.0.0.9", null, null);
+        var csrf = mvc.perform(get("/api/customer/csrf").session(new MockHttpSession())).andReturn();
+        Cookie session = csrf.getResponse().getCookie("SESSION");
+        String header = JsonPath.read(csrf.getResponse().getContentAsString(), "$.csrfHeader");
+        String token = JsonPath.read(csrf.getResponse().getContentAsString(), "$.csrfToken");
+        mvc.perform(post("/api/customer/auth/email/verify").cookie(session).header(header, token).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"" + email + "\",\"challengeId\":\"" + sent.challengeId()
+                                + "\",\"code\":\"" + sender.lastCode.get() + "\"}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+        assertThat(jdbc.queryForObject("SELECT enabled FROM customer_account_access WHERE customer_id=?", Boolean.class, customerId)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT status FROM customer_email_otp WHERE id=?", String.class, sent.challengeId())).isEqualTo("consumed");
     }
 
     @Test
@@ -212,8 +282,18 @@ class CustomerOtpMySqlTest {
         assertThat(accounts.email(customerId)).isEqualTo(email);
     }
 
-    private void sendAfter(CountDownLatch ready, CountDownLatch start, String email, String captchaId, String answer, String ip) throws Exception {
-        ready.countDown(); start.await(); otp.send(email, "login", captchaId, answer, ip, null, null);
+    private void sendAfter(CustomerEmailOtpService service, CountDownLatch ready, CountDownLatch start,
+                           String email, String captchaId, String answer, String ip) throws Exception {
+        ready.countDown(); start.await(); service.send(email, "login", captchaId, answer, ip, null, null);
+    }
+
+    private boolean consumeAfter(CustomerEmailOtpService service, CountDownLatch ready, CountDownLatch start,
+                                 String challenge, String email, String code) throws Exception {
+        ready.countDown(); start.await(); return service.consume(challenge, email, "login", code, null, null, "127.0.0.4");
+    }
+
+    private CustomerEmailOtpService peerService() {
+        return new CustomerEmailOtpService(new JdbcTemplate(dataSource), transactionManager, captcha, sender, "stub", "");
     }
 
     private static String email() { return "otp-" + UUID.randomUUID() + "@example.test"; }
@@ -224,6 +304,19 @@ class CustomerOtpMySqlTest {
     }
     static class CapturingSender implements CustomerEmailOtpSender {
         final AtomicReference<String> lastCode = new AtomicReference<>();
-        @Override public void send(String recipient, String code) { lastCode.set(code); }
+        volatile CountDownLatch entered;
+        volatile CountDownLatch release;
+        void blockNext() { entered = new CountDownLatch(1); release = new CountDownLatch(1); }
+        void reset() { lastCode.set(null); entered = null; release = null; }
+        @Override public void send(String recipient, String code) {
+            lastCode.set(code);
+            var signal = entered; var continueSending = release;
+            if (signal != null && continueSending != null) {
+                signal.countDown();
+                try { if (!continueSending.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("test sender timed out"); }
+                catch (InterruptedException exception) { Thread.currentThread().interrupt(); throw new IllegalStateException("test sender interrupted"); }
+                finally { entered = null; release = null; }
+            }
+        }
     }
 }

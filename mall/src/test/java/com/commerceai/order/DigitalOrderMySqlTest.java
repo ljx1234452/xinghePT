@@ -49,6 +49,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -511,6 +512,122 @@ class DigitalOrderMySqlTest {
         mvc.perform(get(PUBLIC + "/{number}", number).header(TOKEN_HEADER, TOKEN)).andExpect(status().isNotFound());
         mvc.perform(post("/api/customer/orders/{number}/mark-paid", number).with(buyerSession).with(csrf().asHeader()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("paid_pending_confirm"));
+    }
+
+    @Test
+    void claimRequiresCustomerAndCsrfAndPreservesDeliveredOrderWhileRevokingGuestAccess() throws Exception {
+        String buyer = "claim-" + UUID.randomUUID().toString().substring(0, 12);
+        String other = "claim-" + UUID.randomUUID().toString().substring(0, 12);
+        accounts.register(buyer, "合成认领顾客", "synthetic-password-42");
+        accounts.register(other, "合成其他顾客", "synthetic-password-42");
+        var buyerSession = user(accounts.loadUserByUsername(buyer));
+        var otherSession = user(accounts.loadUserByUsername(other));
+        var product = product("manual", "card_secret", null);
+        String body = order(product, "{}");
+        String number = number(place(body));
+        jdbc.update("""
+                UPDATE mall_order SET status='delivered', buyer_marked_paid_at=CURRENT_TIMESTAMP(6),
+                    confirmed_paid_at=CURRENT_TIMESTAMP(6), delivered_at=CURRENT_TIMESTAMP(6),
+                    delivery_secret='synthetic-claim-secret', delivery_note='synthetic delivery note'
+                WHERE number=?
+                """, number);
+        String hashBefore = jdbc.queryForObject("SELECT guest_query_token_hash FROM mall_order WHERE number=?", String.class, number);
+        String statusBefore = jdbc.queryForObject("SELECT status FROM mall_order WHERE number=?", String.class, number);
+
+        mvc.perform(post("/api/customer/digital-orders/claim").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/customer/digital-orders/claim").with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                .andExpect(status().isUnauthorized());
+
+        var wrong = mvc.perform(post("/api/customer/digital-orders/claim").with(otherSession).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + "B".repeat(43) + "\"}"))
+                .andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
+        mvc.perform(post("/api/customer/digital-orders/claim").with(buyerSession).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                .andExpect(status().isNoContent()).andExpect(content().string(""));
+        // The owning customer can retry idempotently with the original proof.
+        mvc.perform(post("/api/customer/digital-orders/claim").with(buyerSession).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                .andExpect(status().isNoContent());
+        var crossCustomer = mvc.perform(post("/api/customer/digital-orders/claim").with(otherSession).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                .andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
+        assertThat(crossCustomer).isEqualTo(wrong);
+        assertThat(jdbc.queryForObject("SELECT customer_id FROM mall_order WHERE number=?", String.class, number))
+                .isEqualTo(accounts.loadUserByUsername(buyer).getUsername());
+        assertThat(jdbc.queryForObject("SELECT guest_query_token_hash FROM mall_order WHERE number=?", String.class, number)).isEqualTo(hashBefore);
+        assertThat(jdbc.queryForObject("SELECT status FROM mall_order WHERE number=?", String.class, number)).isEqualTo(statusBefore);
+        assertThat(jdbc.queryForObject("SELECT delivery_secret FROM mall_order WHERE number=?", String.class, number)).isEqualTo("synthetic-claim-secret");
+        mvc.perform(get(PUBLIC + "/{number}", number).header(TOKEN_HEADER, TOKEN)).andExpect(status().isNotFound());
+        mvc.perform(post(PUBLIC).with(guestIp()).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isConflict()).andExpect(result -> assertThat(result.getResponse().getContentAsString())
+                        .doesNotContain("synthetic-claim-secret", TOKEN, "guest_query_token_hash", "customer_id"));
+        mvc.perform(get("/api/customer/digital-orders/{number}", number).with(buyerSession))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"))
+                .andExpect(jsonPath("$.deliverySecret").value("synthetic-claim-secret"));
+    }
+
+    @Test
+    void simultaneousClaimsByTheSameCustomerAreIdempotent() throws Exception {
+        String buyer = "claim-race-" + UUID.randomUUID().toString().substring(0, 8);
+        accounts.register(buyer, "并发认领顾客", "synthetic-password-42");
+        var product = product("manual", "card_secret", null);
+        String number = number(place(order(product, "{}")));
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var ready = new CountDownLatch(2);
+            var start = new CountDownLatch(1);
+            var tasks = List.of(1, 2).stream().map(ignored -> workers.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("claim workers did not start");
+                return mvc.perform(post("/api/customer/digital-orders/claim")
+                                .with(user(accounts.loadUserByUsername(buyer))).with(csrf().asHeader())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                        .andReturn().getResponse().getStatus();
+            })).toList();
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(new int[]{tasks.get(0).get(15, TimeUnit.SECONDS), tasks.get(1).get(15, TimeUnit.SECONDS)})
+                    .containsExactlyInAnyOrder(204, 204);
+        } finally {
+            jdbc.update("DELETE FROM mall_order_line WHERE order_number=?", number);
+            jdbc.update("DELETE FROM mall_order WHERE number=?", number);
+            jdbc.update("DELETE FROM product_variant WHERE product_id=?", product.id());
+            jdbc.update("DELETE FROM product WHERE id=?", product.id());
+            jdbc.update("DELETE FROM customer_account_access WHERE customer_id IN (SELECT id FROM customer_account WHERE username=?)", buyer);
+            jdbc.update("DELETE FROM customer_account WHERE username=?", buyer);
+        }
+    }
+
+    @Test
+    void claimRejectsRequestIdAlreadyUsedByTheSameCustomerForAPhysicalOrder() throws Exception {
+        String buyer = "claim-cross-" + UUID.randomUUID().toString().substring(0, 8);
+        accounts.register(buyer, "跨类型请求顾客", "synthetic-password-42");
+        var buyerSession = user(accounts.loadUserByUsername(buyer));
+        var digital = product("manual", "card_secret", null);
+        String guestBody = order(digital, "{}");
+        String requestId = JsonPath.read(guestBody, "$.requestId");
+        String number = number(place(guestBody));
+        var physical = products.create("a", new CreateProductRequest("合成实物订单商品", new BigDecimal("5.00"), 5, true, "", ""));
+        mvc.perform(post("/api/customer/orders").with(buyerSession).with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"requestId":"%s","shopId":"a","productId":"%s","variantId":null,"quantity":1,
+                                 "confirmedPrice":500,"recipient":"合成收件人","phone":"13800000000","address":"合成地址"}
+                                """.formatted(requestId, physical.id())))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/customer/digital-orders/claim").with(buyerSession).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNumber\":\"" + number + "\",\"guestQueryToken\":\"" + TOKEN + "\"}"))
+                .andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("SELECT customer_id FROM mall_order WHERE number=?", String.class, number)).isNull();
     }
 
     @Test
