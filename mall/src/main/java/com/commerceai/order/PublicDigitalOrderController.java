@@ -91,6 +91,16 @@ class PublicDigitalOrderController {
         return noStore(orders.markPaid(number, customer.getName(), null));
     }
 
+    @PostMapping("/api/customer/digital-orders/claim")
+    ResponseEntity<Void> claim(Principal customer, @RequestBody ClaimRequest request) {
+        orders.claim(customer.getName(), request.orderNumber(), request.guestQueryToken());
+        return ResponseEntity.noContent().cacheControl(org.springframework.http.CacheControl.noStore()).build();
+    }
+
+    record ClaimRequest(String orderNumber, String guestQueryToken) {
+        @Override public String toString() { return "ClaimRequest[protected]"; }
+    }
+
     @PostMapping("/api/public/orders/{number}/switch-payment-qr")
     ResponseEntity<DigitalOrders.BuyerView> guestSwitch(@PathVariable String number,
             @RequestHeader(name = TOKEN, required = false) String token, @RequestBody DigitalOrders.SwitchPayment input) {

@@ -76,10 +76,11 @@ class DigitalOrders {
                 SELECT name FROM platform_shop WHERE id = ? AND enabled = TRUE FOR UPDATE
                 """, (row, index) -> row.getString(1), shopId).stream().findFirst().orElseThrow(DigitalOrders::notFound);
         var previous = customer == null
-                ? store.orders("AND o.shop_id = ? AND o.guest_query_token_hash = ? AND o.request_id = ?", shopId, guestHash, request)
+                ? store.orders("AND o.shop_id = ? AND o.guest_query_token_hash = ? AND o.request_id = ? FOR UPDATE OF o", shopId, guestHash, request)
                 : store.orders("AND o.customer_id = ? AND o.request_id = ?", customer, request);
         if (!previous.isEmpty()) {
             var existing = previous.getFirst();
+            if (customer == null && existing.customer() != null) throw conflict("订单请求已处理，请刷新订单状态");
             var inputs = inputs(input.buyerInputs(), existing.snapshot().fields());
             if (!existing.shop().equals(shopId) || !existing.product().equals(productId) || !existing.variant().equals(variantId)
                     || !existing.phone().equals(phone) || existing.quantity() != input.quantity() || !existing.channel().equals(channel)
@@ -129,6 +130,23 @@ class DigitalOrders {
                 """, number, productId, variantId, shopName, product.name(), variant.name(), variant.price(), quantity);
         store.reduceStock(shopId, productId, variantId, quantity);
         return buyerView(store.lock(shopId, number));
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    void claim(String customer, String number, String token) {
+        var order = store.lockByNumber(number);
+        String supplied = tokenHash(token);
+        if (supplied == null || order.tokenHash() == null
+                || !MessageDigest.isEqual(supplied.getBytes(StandardCharsets.US_ASCII), order.tokenHash().getBytes(StandardCharsets.US_ASCII)))
+            throw notFound();
+        if (customer.equals(order.customer())) return;
+        if (order.customer() != null) throw notFound();
+        String requestId = jdbc.queryForObject("SELECT request_id FROM mall_order WHERE number = ?", String.class, number);
+        if (!jdbc.queryForList("SELECT number FROM mall_order WHERE customer_id = ? AND request_id = ? AND number <> ? FOR UPDATE",
+                customer, requestId, number).isEmpty()) throw conflict("该订单与已有订单请求编号冲突，请联系人工处理");
+        int changed = jdbc.update("UPDATE mall_order SET customer_id = ? WHERE number = ? AND order_type = 'digital' AND customer_id IS NULL",
+                customer, number);
+        if (changed != 1) throw notFound();
     }
 
     DigitalShopSettings.PublicInfo paymentAvailability(String shop, String product, String variant) {
