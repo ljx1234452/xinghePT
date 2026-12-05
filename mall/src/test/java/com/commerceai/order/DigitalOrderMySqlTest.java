@@ -969,7 +969,7 @@ class DigitalOrderMySqlTest {
         mvc.perform(post("/api/merchant/orders/{number}/confirm-and-deliver", number)
                         .with(merchant("b")).with(csrf().asHeader()).contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isNotFound());
-        mvc.perform(delete("/api/merchant/card-keys/{id}", card).with(merchant("b")).with(csrf().asHeader()))
+        mvc.perform(delete("/api/merchant/card-keys/{id}", card).with(merchant("b")).header("X-Expected-Tenant", "b").with(csrf().asHeader()))
                 .andExpect(status().isNotFound());
         assertThat(jdbc.queryForObject("SELECT status FROM local_card_key WHERE id = ?", String.class, card)).isEqualTo("reserved");
     }

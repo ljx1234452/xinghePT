@@ -6,6 +6,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -43,6 +44,8 @@ class DigitalFulfillment {
                 break;
             } catch (DuplicateKeyException error) {
                 if (attempt == 2) throw conflict("未能分配上游采购请求号，请重试");
+            } catch (PessimisticLockingFailureException error) {
+                if (attempt == 2) throw conflict("库存并发繁忙，请重试");
             }
         }
         if (!"fulfilling".equals(claimed.status())) return merchantView(claimed, true);
@@ -134,6 +137,7 @@ class DigitalFulfillment {
     }
 
     private String takeCards(DigitalOrderStore.Row order) {
+        if (!store.lockProduct(order.shop(), order.product())) return null;
         var keys = jdbc.query("""
                 SELECT id, secret_text FROM local_card_key
                 WHERE shop_id = ? AND product_id = ? AND (variant_id = ? OR variant_id IS NULL)
@@ -144,7 +148,7 @@ class DigitalFulfillment {
         if (keys.size() != order.quantity()) return null;
         for (var key : keys) {
             jdbc.update("""
-                    UPDATE local_card_key SET status = 'sold', order_number = ?, sold_at = CURRENT_TIMESTAMP(6)
+                    UPDATE local_card_key SET status = 'sold', order_number = ?, sold_at = CURRENT_TIMESTAMP(6), reserved_at = NULL
                     WHERE id = ? AND (status = 'available' OR (status = 'reserved' AND order_number = ?))
                     """, order.number(), key.id(), order.number());
         }
@@ -281,7 +285,8 @@ class DigitalFulfillment {
                     confirmed_paid_at = COALESCE(confirmed_paid_at, CURRENT_TIMESTAMP(6)), delivered_at = CURRENT_TIMESTAMP(6),
                     delivery_verified_by = ?, delivery_verification_note = ?, upstream_next_check_at = NULL WHERE number = ?
                 """, mode, secret, message, operator, verification, order.number());
-        jdbc.update("UPDATE local_card_key SET status = 'available', order_number = NULL WHERE order_number = ? AND status = 'reserved' AND ? <> 'local_pool'",
+        store.lockProduct(order.shop(), order.product());
+        jdbc.update("UPDATE local_card_key SET status = 'available', order_number = NULL, reserved_at = NULL WHERE order_number = ? AND status = 'reserved' AND ? <> 'local_pool'",
                 order.number(), mode);
         store.recalculateProduct(order.shop(), order.product());
     }

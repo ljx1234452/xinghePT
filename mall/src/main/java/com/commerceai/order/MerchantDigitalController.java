@@ -3,12 +3,20 @@ package com.commerceai.order;
 import com.commerceai.security.MerchantIdentity;
 import com.commerceai.upstream.AiviphaoClient;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -19,10 +27,13 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 import static com.commerceai.order.PublicDigitalOrderController.noStore;
 
 @RestController
 class MerchantDigitalController {
+    private static final int MAX_CARD_QUERY_BODY_BYTES = 4_096;
+    private static final int MAX_CARD_BATCH_DELETE_BODY_BYTES = 32_768;
     private final DigitalOrders orders;
     private final DigitalFulfillment fulfillment;
     private final DigitalShopSettings settings;
@@ -33,10 +44,12 @@ class MerchantDigitalController {
     private final PaymentReceipts receipts;
     private final PaymentReceiptOcrService receiptOcr;
     private final MonitorUpstream stock;
+    private final JsonMapper json;
 
     MerchantDigitalController(DigitalOrders orders, DigitalFulfillment fulfillment, DigitalShopSettings settings,
                               MerchantNotifyService notify, AiviphaoClient upstream, LocalCardInventory cards,
-                              FixedPaymentQr qr, PaymentReceipts receipts, MonitorUpstream stock, PaymentReceiptOcrService receiptOcr) {
+                              FixedPaymentQr qr, PaymentReceipts receipts, MonitorUpstream stock,
+                              PaymentReceiptOcrService receiptOcr, JsonMapper json) {
         this.orders = orders;
         this.fulfillment = fulfillment;
         this.settings = settings;
@@ -47,6 +60,7 @@ class MerchantDigitalController {
         this.receipts = receipts;
         this.receiptOcr = receiptOcr;
         this.stock = stock;
+        this.json = json;
     }
 
     @GetMapping("/api/merchant/payment-qrs")
@@ -266,19 +280,115 @@ class MerchantDigitalController {
     }
 
     @GetMapping("/api/merchant/card-keys")
-    ResponseEntity<List<LocalCardInventory.Entry>> cards(HttpServletRequest request, @RequestParam(required = false) String productId) {
-        return noStore(cards.list(shop(request), productId));
+    ResponseEntity<LocalCardInventory.CardPage> cards(HttpServletRequest request, HttpServletResponse response,
+                                                      @RequestParam(required = false) String productId,
+                                                      @RequestParam(required = false) String variantId,
+                                                      @RequestParam(required = false) String status) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        var identity = requireCardTenant(request);
+        if (request.getParameter("query") != null || request.getParameter("keyword") != null
+                || request.getParameter("q") != null) {
+            throw DigitalShopSettings.bad("关键词搜索请使用安全查询接口");
+        }
+        return noStore(cards.list(identity.tenantId(), productId, variantId, status));
+    }
+
+    @PostMapping("/api/merchant/card-keys/query")
+    ResponseEntity<LocalCardInventory.CardPage> queryCards(HttpServletRequest request, HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        var identity = requireCardTenant(request);
+        var input = readBoundedJson(request, MAX_CARD_QUERY_BODY_BYTES, LocalCardInventory.QueryRequest.class);
+        return noStore(cards.query(identity.tenantId(), input));
+    }
+
+    @GetMapping("/api/merchant/card-keys/{id}/secret")
+    ResponseEntity<LocalCardInventory.SecretView> cardSecret(HttpServletRequest request, HttpServletResponse response,
+                                                             @PathVariable String id) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        var identity = requireCardTenant(request);
+        return noStore(cards.secret(identity.tenantId(), identity.username(), id));
     }
 
     @PostMapping("/api/merchant/card-keys/batch")
-    ResponseEntity<Map<String, Integer>> addCards(HttpServletRequest request, @RequestBody LocalCardInventory.Import input) {
+    ResponseEntity<Map<String, Integer>> addCards(HttpServletRequest request, HttpServletResponse response,
+                                                  @RequestBody LocalCardInventory.Import input) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         return noStore(Map.of("imported", cards.add(shop(request), input)));
     }
 
     @DeleteMapping("/api/merchant/card-keys/{id}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    void deleteCard(HttpServletRequest request, @PathVariable String id) {
-        cards.delete(shop(request), id);
+    ResponseEntity<Void> deleteCard(HttpServletRequest request, HttpServletResponse response,
+                                    @PathVariable String id) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        var identity = requireCardTenant(request);
+        cards.delete(identity.tenantId(), id);
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @PostMapping("/api/merchant/card-keys/batch-delete")
+    ResponseEntity<LocalCardInventory.BatchDeleteResult> batchDeleteCards(HttpServletRequest request,
+                                                                          HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        var identity = requireCardTenant(request);
+        var input = readBoundedJson(request, MAX_CARD_BATCH_DELETE_BODY_BYTES,
+                LocalCardInventory.BatchDeleteRequest.class);
+        return noStore(cards.deleteBatch(identity.tenantId(), input == null ? null : input.ids()));
+    }
+
+    @ExceptionHandler(ResponseStatusException.class)
+    ResponseEntity<ProblemDetail> handleStatus(ResponseStatusException error) {
+        var builder = ResponseEntity.status(error.getStatusCode()).cacheControl(CacheControl.noStore());
+        if (error.getStatusCode().value() == HttpStatus.TOO_MANY_REQUESTS.value()) {
+            builder.header(HttpHeaders.RETRY_AFTER, "60");
+        }
+        return builder.body(error.getBody());
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    ResponseEntity<ProblemDetail> handleUnreadable(HttpMessageNotReadableException error) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .cacheControl(CacheControl.noStore())
+                .body(ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "请求格式无效"));
+    }
+
+    private static MerchantIdentity requireCardTenant(HttpServletRequest request) {
+        var identity = MerchantIdentity.require(request);
+        String expected = request.getHeader("X-Expected-Tenant");
+        if (expected == null || expected.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "缺少租户校验头");
+        }
+        if (!expected.equals(identity.tenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "当前店铺上下文已变化，请刷新页面");
+        }
+        return identity;
+    }
+
+    private <T> T readBoundedJson(HttpServletRequest request, int maxBytes, Class<T> type) {
+        if (request.getContentLengthLong() > maxBytes) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "请求体过大");
+        }
+        try {
+            var out = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int total = 0;
+            int read;
+            var in = request.getInputStream();
+            while ((read = in.read(buf)) != -1) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "请求体过大");
+                }
+                out.write(buf, 0, read);
+            }
+            if (total == 0) {
+                throw DigitalShopSettings.bad("请求体不能为空");
+            }
+            return json.readValue(out.toByteArray(), type);
+        } catch (ResponseStatusException error) {
+            throw error;
+        } catch (IOException | RuntimeException error) {
+            throw DigitalShopSettings.bad("请求格式无效");
+        }
     }
 
     private static String shop(HttpServletRequest request) { return MerchantIdentity.require(request).tenantId(); }

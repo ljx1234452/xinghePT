@@ -67,9 +67,37 @@ export interface PlaceOrder {
   buyerInputs: Record<string, string>; requestId: string; guestQueryToken?: string; confirmedPrice: number
 }
 export interface UpstreamStatus { enabled: boolean; connected: boolean; shopName: string | null; balanceCents: number | null; error: string | null }
+export type LocalCardStatus = 'available' | 'reserved' | 'sold' | (string & {})
 export interface LocalCard {
-  id: string; productId: string; variantId: string | null; status: 'available' | 'sold'; orderNumber: string | null
-  createdAt: string; soldAt: string | null
+  id: string
+  shortId: string
+  productId: string
+  variantId: string | null
+  secretPreview: string
+  status: LocalCardStatus
+  orderNumber: string | null
+  createdAt: string
+  reservedAt: string | null
+  soldAt: string | null
+}
+export interface LocalCardPageCounts {
+  available: number
+  reserved: number
+  sold: number
+  scope: 'page'
+}
+export interface LocalCardPage {
+  items: LocalCard[]
+  truncated: boolean
+  counts: LocalCardPageCounts
+}
+export interface LocalCardSecret {
+  id: string
+  secretText: string
+}
+export interface LocalCardBatchDeleteResult {
+  deleted: number
+  skipped: number
 }
 export interface CardProduct { id: string; name: string; productType?: string; variants?: { id: string; name: string; deliveryKind?: DeliveryKind }[] }
 

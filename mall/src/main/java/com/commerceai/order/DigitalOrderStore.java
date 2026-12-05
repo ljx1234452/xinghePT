@@ -172,7 +172,7 @@ public class DigitalOrderStore {
                 """, (row, index) -> row.getString(1), shop, product, remaining);
         if (exclusive.size() + shared.size() < quantity) throw DigitalOrders.conflict("本地库存刚刚发生变化，请重试");
         for (String id : java.util.stream.Stream.concat(exclusive.stream(), shared.stream()).toList())
-            jdbc.update("UPDATE local_card_key SET status = 'reserved', order_number = ? WHERE id = ? AND status = 'available'", order, id);
+            jdbc.update("UPDATE local_card_key SET status = 'reserved', order_number = ?, reserved_at = CURRENT_TIMESTAMP(6) WHERE id = ? AND status = 'available'", order, id);
     }
 
     record ProbeEvidence(String shop, String product, String variant, String code, String race, String sku,
@@ -195,7 +195,7 @@ public class DigitalOrderStore {
                 """, kind, reason, order.number());
         if (!lockProduct(order.shop(), order.product())) return;
         jdbc.update("UPDATE mall_order SET stock_reserve_state = IF(stock_reserve_state = 'consumed_upstream', 'consumed_upstream', 'released') WHERE number = ? AND stock_reserve_state IN ('reserved','consumed_upstream')", order.number());
-        jdbc.update("UPDATE local_card_key SET status = 'available', order_number = NULL WHERE order_number = ? AND status = 'reserved'", order.number());
+        jdbc.update("UPDATE local_card_key SET status = 'available', order_number = NULL, reserved_at = NULL WHERE order_number = ? AND status = 'reserved'", order.number());
         if ("manual".equals(order.mode()) && "manual".equals(order.reserveSource()))
             jdbc.update("UPDATE product_variant SET stock = stock + ? WHERE product_id = ? AND id = ?",
                     order.quantity(), order.product(), order.variant());
@@ -357,7 +357,7 @@ public class DigitalOrderStore {
         return count == null ? 0 : count;
     }
 
-    private int legacyLocalReserved(String shop, String product, String variant) {
+    int legacyLocalReserved(String shop, String product, String variant) {
         Integer count = jdbc.queryForObject("""
                 SELECT COALESCE(SUM(i.quantity),0) FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
                 WHERE o.shop_id = ? AND o.order_type = 'digital' AND i.product_id = ? AND i.variant_id = ?
@@ -368,7 +368,7 @@ public class DigitalOrderStore {
         return count == null ? 0 : count;
     }
 
-    private int legacyLocalSharedReserved(String shop, String product) {
+    int legacyLocalSharedReserved(String shop, String product) {
         Integer count = jdbc.queryForObject("""
                 SELECT COALESCE(SUM(i.quantity),0) FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
                 WHERE o.shop_id = ? AND o.order_type = 'digital' AND i.product_id = ? AND o.stock_reserve_state = 'reserved'
@@ -388,7 +388,7 @@ public class DigitalOrderStore {
                 """, Integer.class, shop, product, variant);
     }
 
-    private boolean lockProduct(String shop, String product) {
+    boolean lockProduct(String shop, String product) {
         return !jdbc.queryForList("SELECT id FROM product WHERE tenant_id = ? AND id = ? FOR UPDATE", shop, product).isEmpty();
     }
 

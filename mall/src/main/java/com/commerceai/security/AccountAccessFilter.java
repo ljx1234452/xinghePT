@@ -4,6 +4,7 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -54,6 +55,7 @@ final class AccountAccessFilter extends OncePerRequestFilter {
         // 版本号失配或账号/店铺已被禁用：仅清除当前端的会话状态，保留同浏览器其他端的登录态
         if (access == null) {
             scope.end(request, response, authentication);
+            response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             return;
         }
@@ -62,11 +64,13 @@ final class AccountAccessFilter extends OncePerRequestFilter {
             // 前端传入期望租户头时，防止同一浏览器切换商家登录态后跨店串写
             String expectedTenant = request.getHeader("X-Expected-Tenant");
             if (expectedTenant != null && !expectedTenant.equals(access.shopId())) {
+                response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                 response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
                 return;
             }
             // 首次登录或重置密码后未完成改密前，锁定除会话读取与改密以外的一切商家后台接口
             if (access.mustChangePassword() && !MERCHANT_SESSION.matches(request) && !CHANGE_PASSWORD.matches(request)) {
+                response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                 response.setStatus(HttpServletResponse.SC_FORBIDDEN);
                 return;
             }
