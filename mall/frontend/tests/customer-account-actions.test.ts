@@ -75,3 +75,68 @@ it('rechecks the current password to request a binding code and updates the curr
   expect(wrapper.emitted('bound')).toEqual([['buyer@example.test', 'b***@example.test']])
   expect(wrapper.text()).toContain('邮箱已绑定')
 })
+
+it('shows the refreshed captcha for resend and keeps email-code confirmation independent of it', async () => {
+  const calls: Array<[string, RequestInit | undefined]> = []
+  let captchaCount = 0
+  let sendCount = 0
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    calls.push([path, init])
+    if (path === '/api/customer/auth/captcha') {
+      captchaCount++
+      return reply({ challengeId: `captcha-${captchaCount}`, image: `data:image/png;base64,captcha${captchaCount}` })
+    }
+    if (path === '/api/customer/email/bind/send') {
+      sendCount++
+      return reply({ challengeId: `bind-${sendCount}`, cooldownSeconds: 60 })
+    }
+    if (path === '/api/customer/email/bind/verify') return reply({ email: 'buyer@example.test', maskedEmail: 'b***@example.test' })
+    return reply({}, 404)
+  }))
+  let tick: (() => void) | undefined
+  vi.spyOn(window, 'setInterval').mockImplementation((handler) => {
+    tick = handler as () => void
+    return 1
+  })
+
+  const wrapper = mount(CustomerAccountActions, { props: { session, binding: true } })
+  ;(wrapper.get('details').element as HTMLDetailsElement).open = true
+  await wrapper.get('details').trigger('toggle')
+  await flushPromises()
+  await wrapper.find('input[type="email"]').setValue('buyer@example.test')
+  await wrapper.find('input[type="password"]').setValue('Synthetic-Pass-42')
+  await wrapper.find('input[maxlength="4"]').setValue('A2BC')
+  await wrapper.findAll('form')[0].trigger('submit')
+  await flushPromises()
+
+  const captchaInput = wrapper.find('input[maxlength="4"]')
+  expect(captchaInput.exists()).toBe(true)
+  expect(wrapper.find('img[alt="图形验证码"]').attributes('src')).toBe('data:image/png;base64,captcha2')
+  expect(wrapper.text()).toContain('图形码仅用于重新发送验证码')
+  expect(wrapper.text()).toContain('确认绑定只需填写邮箱验证码')
+
+  await captchaInput.setValue('D4EF')
+  await wrapper.find('input[type="password"]').setValue('Synthetic-Pass-43')
+  await wrapper.find('input[autocomplete="one-time-code"]').setValue('123456')
+  for (let second = 0; second < 60; second++) tick?.()
+  await flushPromises()
+  const resend = wrapper.findAll('button').find(button => button.text().includes('重新发送验证码'))!
+  expect(resend.text()).toBe('重新发送验证码')
+  await resend.trigger('click')
+  await flushPromises()
+
+  const sends = calls.filter(([path]) => path === '/api/customer/email/bind/send')
+  expect(JSON.parse(String(sends[1][1]?.body))).toMatchObject({
+    email: 'buyer@example.test', currentPassword: 'Synthetic-Pass-43',
+    captchaId: 'captcha-2', captchaAnswer: 'D4EF',
+  })
+  expect(wrapper.find('input[maxlength="4"]').exists()).toBe(true)
+  expect(wrapper.find('img[alt="图形验证码"]').attributes('src')).toBe('data:image/png;base64,captcha3')
+
+  await wrapper.find('input[autocomplete="one-time-code"]').setValue('654321')
+  await wrapper.findAll('form')[0].trigger('submit')
+  await flushPromises()
+  const verify = calls.find(([path]) => path === '/api/customer/email/bind/verify')
+  expect(JSON.parse(String(verify?.[1]?.body))).toEqual({ email: 'buyer@example.test', challengeId: 'bind-2', code: '654321' })
+  expect(wrapper.emitted('bound')).toEqual([['buyer@example.test', 'b***@example.test']])
+})

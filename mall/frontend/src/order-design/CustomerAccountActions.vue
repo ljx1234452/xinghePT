@@ -116,7 +116,17 @@ onUnmounted(() => window.clearInterval(timer))
         <form v-else class="fields" @submit.prevent="verifyCode">
           <label>邮箱验证码<input v-model="code" inputmode="numeric" autocomplete="one-time-code" required pattern="[0-9]{6}" maxlength="6" /></label>
           <label>当前密码（重新发送时复验）<input v-model="password" type="password" autocomplete="current-password" maxlength="72" /></label>
-          <button class="button secondary" type="button" :disabled="busy || cooldown > 0 || !password" @click="sendCode">
+          <div class="email-captcha-row">
+            <label>重发用图形验证码<input v-model="answer" autocomplete="off" maxlength="4" /></label>
+            <button type="button" class="captcha-refresh" :disabled="busy || !challengeId" aria-label="刷新图形验证码" @click="refreshCaptcha">
+              <img v-if="image" :src="image" alt="图形验证码" /><span v-else>加载验证码</span>
+            </button>
+          </div>
+          <p class="subtle">
+            {{ cooldown ? '冷却中，可先填写图形码；倒计时结束后可以重新发送。' : '冷却结束，可填写图形码并复验当前密码重新发送。' }}
+            图形码仅用于重新发送验证码；确认绑定只需填写邮箱验证码。
+          </p>
+          <button class="button secondary" type="button" :disabled="busy || cooldown > 0 || !password || !challengeId || !answer.trim()" @click="sendCode">
             {{ cooldown ? `请等待 ${cooldown} 秒` : '重新发送验证码' }}
           </button>
           <button class="button primary" type="submit" :disabled="busy">确认绑定</button>
