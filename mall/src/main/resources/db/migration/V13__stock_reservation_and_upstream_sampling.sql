@@ -1,6 +1,7 @@
 ALTER TABLE product_variant
     ADD COLUMN upstream_stock_checked_at TIMESTAMP(6) NULL,
-    ADD COLUMN upstream_stock_version BIGINT NOT NULL DEFAULT 0;
+    ADD COLUMN upstream_stock_version BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN upstream_binding_version BIGINT NOT NULL DEFAULT 0;
 
 ALTER TABLE mall_order
     ADD COLUMN stock_reserve_source VARCHAR(16) NULL,
