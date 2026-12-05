@@ -9,6 +9,7 @@ import java.net.http.HttpResponse;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.time.Duration;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
@@ -20,6 +21,7 @@ public class AiviphaoClient {
     private static final String TRADE_PATH = COMMODITY + "trade";
     private static final int MAX_ERROR_LENGTH = 400;
     private static final Set<String> REJECTIONS = Set.of("余额不足", "库存不足", "商品已下架", "账户余额不足");
+    private static final Set<String> EMPTY_INVENTORY = Set.of("库存不足", "商品已下架");
     private final UpstreamProperties config;
     private final JsonMapper json;
     private final HttpClient http;
@@ -51,6 +53,10 @@ public class AiviphaoClient {
 
     public JsonNode inventory(String code, String race, Map<String, String> sku) {
         return post(COMMODITY + "inventory", selection("sharedCode", code, race, sku));
+    }
+
+    public JsonNode inventoryForOrder(String code, String race, Map<String, String> sku, Duration timeout) {
+        return post(COMMODITY + "inventory", selection("sharedCode", code, race, sku), timeout);
     }
 
     public JsonNode valuation(String code, int quantity, String race, Map<String, String> sku) {
@@ -100,9 +106,13 @@ public class AiviphaoClient {
     }
 
     private JsonNode post(String path, Map<String, ?> fields) {
+        return post(path, fields, config.timeout);
+    }
+
+    private JsonNode post(String path, Map<String, ?> fields, Duration timeout) {
         if (!availableFor(config.shopId)) throw new Failure("上游账号尚未配置", true);
         String form = AiviphaoSigner.form(fields, config.appId, config.appKey);
-        var request = HttpRequest.newBuilder(config.baseUrl.resolve(path)).timeout(config.timeout)
+        var request = HttpRequest.newBuilder(config.baseUrl.resolve(path)).timeout(timeout)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .header("Accept", "application/json").POST(HttpRequest.BodyPublishers.ofString(form)).build();
         try {
@@ -115,7 +125,7 @@ public class AiviphaoClient {
                     boolean rejected = REJECTIONS.contains(message);
                     throw new Failure(rejected ? message : "上游未确认请求成功，请核对该订单", rejected);
                 }
-                throw new Failure(diagnostic(message), false);
+                throw new Failure(diagnostic(message), path.endsWith("/inventory") && EMPTY_INVENTORY.contains(message));
             }
             return envelope.path("data");
         } catch (InterruptedException error) {

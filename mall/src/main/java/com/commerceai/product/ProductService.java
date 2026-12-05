@@ -6,6 +6,8 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
+import com.commerceai.order.DigitalOrderStore;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -43,10 +45,19 @@ public class ProductService {
 
     private final ProductMapper mapper;
     private final ApplicationEventPublisher events;
+    private final DigitalOrderStore stock;
+
+    @Autowired
+    public ProductService(ProductMapper mapper, ApplicationEventPublisher events, DigitalOrderStore stock) {
+        this.mapper = mapper;
+        this.events = events;
+        this.stock = stock;
+    }
 
     public ProductService(ProductMapper mapper, ApplicationEventPublisher events) {
         this.mapper = mapper;
         this.events = events;
+        this.stock = null;
     }
 
     /**
@@ -66,6 +77,8 @@ public class ProductService {
         product = product.withProductNo(mapper.allocatedProductNumber(tenantId));
         mapper.insert(tenantId, product);
         if (product.variants() != null) insertVariants(tenantId, product.id(), product.variants());
+        if (stock != null && "digital".equals(product.productType()) && product.variants() != null && !product.variants().isEmpty())
+            stock.recalculateProduct(tenantId, product.id());
         if (product.published()) events.publishEvent(new PublicCatalogChanged(tenantId));
         return product;
     }
@@ -91,6 +104,24 @@ public class ProductService {
         Product previous = mapper.findProduct(tenantId, id).orElseThrow(ProductService::productNotFound);
         List<ProductVariant> previousVariants = mapper.findVariants(tenantId, id);
         Product product = fromRequest(id, request, previous, previousVariants);
+        if (request.variants() != null) {
+            var nextById = new java.util.HashMap<String, ProductVariant>();
+            product.variants().forEach(variant -> nextById.put(variant.id(), variant));
+            for (ProductVariant old : previousVariants) {
+                ProductVariant next = nextById.get(old.id());
+                boolean bindingChanged = next == null || !sameUpstreamBinding(old, next);
+                boolean modeChanged = next == null || !Objects.equals(old.deliveryMode(), next.deliveryMode());
+                if ((bindingChanged || modeChanged) && (mapper.hasUnsoldExclusiveCards(tenantId, id, old.id())
+                        || mapper.hasActiveDigitalOrders(tenantId, id, old.id())))
+                    throw badRequest("该规格仍有未售专属卡密或在途订单，请先处理卡密和订单后再删除、改绑或切换发货方式");
+            }
+        }
+        if (!product.productType().equals(previous.productType())) {
+            for (ProductVariant old : previousVariants) {
+                if (mapper.hasUnsoldExclusiveCards(tenantId, id, old.id()) || mapper.hasActiveDigitalOrders(tenantId, id, old.id()))
+                    throw badRequest("该商品仍有未售专属卡密或在途订单，请先处理卡密和订单后再切换商品类型");
+            }
+        }
         if (!product.productType().equals(previous.productType()) && !mapper.pendingOrderQuantities(tenantId, id).isEmpty()) {
             throw badRequest("请先处理未完成订单，再修改商品类型");
         }
@@ -125,6 +156,9 @@ public class ProductService {
             for (ProductVariant old : previousVariants) if (!retained.contains(old.id()))
                 mapper.deleteVariant(tenantId, id, old.id());
         }
+
+        if (stock != null && "digital".equals(product.productType()) && variants != null && !variants.isEmpty())
+            stock.recalculateProduct(tenantId, id);
 
         var state = mapper.findWriteState(tenantId, id).orElseThrow(ProductService::productNotFound);
         if (current.published() || state.published()) events.publishEvent(new PublicCatalogChanged(tenantId));
@@ -302,7 +336,7 @@ public class ProductService {
         String mode = option(request.deliveryMode(), previous == null ? defaultMode : previous.deliveryMode(),
                 DELIVERY_MODES, "发货方式无效");
         List<ProductVariant> variants = request.variants() == null ? null
-                : normalizeVariants(request.variants(), previousVariants, mode);
+                : normalizeVariants(request.variants(), previousVariants, mode, "digital".equals(type));
         boolean hasVariants = variants != null && !variants.isEmpty();
         int priceCents = hasVariants ? variants.stream().mapToInt(ProductVariant::priceCents).min().orElseThrow()
                 : request.price().movePointRight(2).intValueExact();
@@ -319,7 +353,7 @@ public class ProductService {
     }
 
     private static List<ProductVariant> normalizeVariants(List<CreateProductRequest.VariantRequest> requests,
-                                                           List<ProductVariant> previousVariants, String defaultMode) {
+                                                           List<ProductVariant> previousVariants, String defaultMode, boolean digital) {
         var names = new HashSet<String>();
         var ids = new HashSet<String>();
         var variants = new ArrayList<ProductVariant>(requests.size());
@@ -343,7 +377,7 @@ public class ProductService {
             if (recharge && !RECHARGE_MODES.contains(inheritedMode)) inheritedMode = "upstream_api";
             String mode = option(request.deliveryMode(), inheritedMode, DELIVERY_MODES, "规格发货方式无效");
             if (recharge && !RECHARGE_MODES.contains(mode)) throw badRequest("直充规格请选择上游或手动发货");
-            int savedStock = "digital".equals(defaultMode) && !"manual".equals(mode)
+            int savedStock = digital && !"manual".equals(mode)
                     ? (previous == null ? 0 : previous.stock()) : request.stock();
             variants.add(new ProductVariant(id, request.name(), request.price().movePointRight(2).intValueExact(),
                     savedStock, image, textOr(request.warrantyTag(), previous == null ? "" : previous.warrantyTag()),
@@ -382,6 +416,12 @@ public class ProductService {
 
     private static String textOr(String value, String fallback) {
         return value == null ? fallback : value.strip();
+    }
+
+    private static boolean sameUpstreamBinding(ProductVariant left, ProductVariant right) {
+        return Objects.equals(left.upstreamCode(), right.upstreamCode())
+                && Objects.equals(left.upstreamRace(), right.upstreamRace())
+                && Objects.equals(left.upstreamSkuJson(), right.upstreamSkuJson());
     }
 
     private static String option(String value, String fallback, Set<String> allowed, String message) {

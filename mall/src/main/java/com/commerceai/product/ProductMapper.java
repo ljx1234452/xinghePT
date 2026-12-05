@@ -189,6 +189,17 @@ public interface ProductMapper {
     @Update("UPDATE product_variant SET upstream_stock_snapshot = NULL, upstream_stock_checked_at = NULL, upstream_stock_version = upstream_stock_version + 1 WHERE product_id = #{productId} AND id = #{variantId}")
     void invalidateUpstreamBinding(@Param("productId") String productId, @Param("variantId") String variantId);
 
+    @Select("SELECT EXISTS (SELECT 1 FROM local_card_key WHERE shop_id = #{tenantId} AND product_id = #{productId} AND variant_id = #{variantId} AND status = 'available')")
+    boolean hasUnsoldExclusiveCards(@Param("tenantId") String tenantId, @Param("productId") String productId, @Param("variantId") String variantId);
+
+    @Select("""
+            SELECT EXISTS (SELECT 1 FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number
+                WHERE o.shop_id = #{tenantId} AND o.order_type = 'digital' AND i.product_id = #{productId} AND i.variant_id = #{variantId}
+                  AND (o.status IN ('unpaid','paid_pending_confirm','fulfill_failed','refund_pending','fulfilling','reconcile_required')
+                    OR (o.status = 'delivering' AND (o.delivery_mode <> 'upstream_api' OR o.upstream_trade_no IS NULL))))
+            """)
+    boolean hasActiveDigitalOrders(@Param("tenantId") String tenantId, @Param("productId") String productId, @Param("variantId") String variantId);
+
     @Insert("""
             INSERT INTO product_variant (id, product_id, name, price_cents, stock, image_url, position,
                     warranty_tag, badge_text, delivery_mode, delivery_kind, upstream_code, upstream_race, upstream_sku_json, buyer_fields_json)

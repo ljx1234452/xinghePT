@@ -56,6 +56,7 @@ class DigitalFulfillment {
                 if (!sameActive(current, request) || "delivering".equals(current.status())) return;
                 jdbc.update("""
                         UPDATE mall_order SET status = 'delivering', upstream_trade_no = ?, upstream_cost_cents = ?,
+                            stock_reserve_state = IF(stock_reserve_source = 'upstream', 'consumed_upstream', stock_reserve_state),
                             upstream_status = 'accepted', upstream_error = NULL, upstream_next_check_at = CURRENT_TIMESTAMP(6)
                         WHERE number = ?
                         """, outcome.tradeNo(), outcome.costCents(), number);
@@ -135,15 +136,17 @@ class DigitalFulfillment {
     private String takeCards(DigitalOrderStore.Row order) {
         var keys = jdbc.query("""
                 SELECT id, secret_text FROM local_card_key
-                WHERE shop_id = ? AND product_id = ? AND (variant_id = ? OR variant_id IS NULL) AND status = 'available'
-                ORDER BY variant_id IS NULL, created_at, id LIMIT ? FOR UPDATE
+                WHERE shop_id = ? AND product_id = ? AND (variant_id = ? OR variant_id IS NULL)
+                  AND (status = 'available' OR (status = 'reserved' AND order_number = ?))
+                ORDER BY (status = 'reserved') DESC, variant_id IS NULL, created_at, id LIMIT ? FOR UPDATE
                 """, (row, index) -> new Card(row.getString(1), row.getString(2)),
-                order.shop(), order.product(), order.variant(), order.quantity());
+                order.shop(), order.product(), order.variant(), order.number(), order.quantity());
         if (keys.size() != order.quantity()) return null;
         for (var key : keys) {
             jdbc.update("""
-                    UPDATE local_card_key SET status = 'sold', order_number = ?, sold_at = CURRENT_TIMESTAMP(6) WHERE id = ?
-                    """, order.number(), key.id());
+                    UPDATE local_card_key SET status = 'sold', order_number = ?, sold_at = CURRENT_TIMESTAMP(6)
+                    WHERE id = ? AND (status = 'available' OR (status = 'reserved' AND order_number = ?))
+                    """, order.number(), key.id(), order.number());
         }
         return String.join("\n", keys.stream().map(Card::secret).toList());
     }
@@ -225,10 +228,11 @@ class DigitalFulfillment {
         }
         jdbc.update("""
                 UPDATE mall_order SET status = 'delivering', upstream_trade_no = COALESCE(?, upstream_trade_no),
+                    stock_reserve_state = IF(stock_reserve_source = 'upstream' AND ? = 1, 'consumed_upstream', stock_reserve_state),
                     upstream_cost_cents = COALESCE(?, upstream_cost_cents), upstream_status = ?, upstream_error = NULL,
                     upstream_next_check_at = TIMESTAMPADD(SECOND, ?, CURRENT_TIMESTAMP(6))
                 WHERE number = ?
-                """, state.tradeNo(), state.costCents(), state.delivered() ? "delivered" : "waiting",
+                """, state.tradeNo(), state.status(), state.costCents(), state.delivered() ? "delivered" : "waiting",
                 state.delivered() && "direct_recharge".equals(order.kind()) ? 600 : 60, order.number());
         if (state.delivered() && "card_secret".equals(order.kind()) && state.secret() != null && !state.secret().isBlank()) {
             deliver(order, "upstream_api", state.secret(), state.note(), null, null);
@@ -273,16 +277,24 @@ class DigitalFulfillment {
                 Math.min(12000, note.codePointCount(0, note.length()))));
         jdbc.update("""
                 UPDATE mall_order SET status = 'delivered', delivery_mode = ?, delivery_secret = ?, delivery_note = ?,
+                    stock_reserve_state = IF(stock_reserve_source IN ('local','manual'), 'released', stock_reserve_state),
                     confirmed_paid_at = COALESCE(confirmed_paid_at, CURRENT_TIMESTAMP(6)), delivered_at = CURRENT_TIMESTAMP(6),
                     delivery_verified_by = ?, delivery_verification_note = ?, upstream_next_check_at = NULL WHERE number = ?
                 """, mode, secret, message, operator, verification, order.number());
+        jdbc.update("UPDATE local_card_key SET status = 'available', order_number = NULL WHERE order_number = ? AND status = 'reserved' AND ? <> 'local_pool'",
+                order.number(), mode);
+        store.recalculateProduct(order.shop(), order.product());
     }
 
     private void fail(DigitalOrderStore.Row order, String status, String reason) {
         jdbc.update("""
                 UPDATE mall_order SET status = 'fulfill_failed', upstream_status = ?, upstream_error = ?,
-                    upstream_next_check_at = NULL WHERE number = ?
-                """, status, reason, order.number());
+                    upstream_next_check_at = NULL,
+                    stock_reserve_state = IF(stock_reserve_source = 'upstream' AND ? IN ('rejected','not_charged','refunded'), 'released', stock_reserve_state)
+                WHERE number = ?
+                """, status, reason, status, order.number());
+        if (Set.of("rejected", "not_charged", "refunded").contains(status))
+            store.recalculateProduct(order.shop(), order.product());
     }
 
     private void defer(DigitalOrderStore.Row order, String reason) {

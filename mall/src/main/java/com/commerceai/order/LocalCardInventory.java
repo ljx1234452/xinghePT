@@ -14,9 +14,11 @@ import static com.commerceai.order.DigitalShopSettings.bad;
 @Service
 class LocalCardInventory {
     private final JdbcTemplate jdbc;
+    private final DigitalOrderStore stock;
 
-    LocalCardInventory(JdbcTemplate jdbc) {
+    LocalCardInventory(JdbcTemplate jdbc, DigitalOrderStore stock) {
         this.jdbc = jdbc;
+        this.stock = stock;
     }
 
     List<Entry> list(String shop, String product) {
@@ -52,11 +54,19 @@ class LocalCardInventory {
         } catch (DuplicateKeyException error) {
             throw conflict("卡密已在本店导入，请核对后重试");
         }
+        stock.recalculateProduct(shop, product);
         return cards.size();
     }
 
+    @Transactional
     void delete(String shop, String id) {
-        if (jdbc.update("DELETE FROM local_card_key WHERE id = ? AND shop_id = ? AND status = 'available'", id, shop) != 0) return;
+        var target = jdbc.query("SELECT product_id FROM local_card_key WHERE id = ? AND shop_id = ?",
+                (row, index) -> row.getString(1), id, shop).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        jdbc.queryForList("SELECT id FROM product WHERE tenant_id = ? AND id = ? FOR UPDATE", shop, target);
+        if (jdbc.update("DELETE FROM local_card_key WHERE id = ? AND shop_id = ? AND status = 'available'", id, shop) != 0) {
+            stock.recalculateProduct(shop, target);
+            return;
+        }
         Boolean exists = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM local_card_key WHERE id = ? AND shop_id = ?)",
                 Boolean.class, id, shop);
         if (Boolean.TRUE.equals(exists)) throw conflict("该卡密不可删除");

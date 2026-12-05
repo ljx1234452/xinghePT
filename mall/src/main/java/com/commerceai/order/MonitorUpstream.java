@@ -33,6 +33,7 @@ class MonitorUpstream {
     boolean enabled(String shop) { return upstream.availableFor(shop); }
 
     boolean inspect(String shop, boolean updateStoreStock) {
+        orders.recalculateAutomaticStock(shop);
         if (!enabled(shop) || !running.tryLock()) return false;
         try {
             checkConnection(shop);
@@ -44,6 +45,7 @@ class MonitorUpstream {
     }
 
     SyncResult syncStockForShop(String shop) {
+        orders.recalculateAutomaticStock(shop);
         if (!enabled(shop)) return new SyncResult(0, 0);
         if (!running.tryLock()) throw DigitalOrders.conflict("库存正在检查，请稍后重试");
         try {
@@ -74,7 +76,6 @@ class MonitorUpstream {
     private SyncResult checkInventory(String shop, boolean updateStoreStock, boolean bounded) {
         var variants = jdbc.query("SELECT p.id, v.id, v.upstream_code, v.upstream_race, v.upstream_sku_json, " + BINDING
                 + " AS binding, v.delivery_mode " + BOUND
-                + (updateStoreStock && !bounded ? " AND v.delivery_mode = 'upstream_api'" : "")
                 + " ORDER BY i.checked_at, p.published DESC, v.id" + (bounded ? " LIMIT 24" : ""),
                 (row, index) -> new Variant(row.getString(1), row.getString(2), row.getString(3), row.getString(4),
                         row.getString(5), row.getString(6), row.getString(7)), shop);
@@ -83,11 +84,12 @@ class MonitorUpstream {
         int failed = 0;
         for (Variant variant : variants) {
             if (Thread.currentThread().isInterrupted() || (bounded && System.nanoTime() >= deadline)) break;
+            Instant sampledAt = Instant.now();
             Integer count = inventoryCount(variant);
             recordInventory(shop, variant, count);
-            boolean writeBack = updateStoreStock && "upstream_api".equals(variant.mode());
+            boolean writeBack = updateStoreStock;
             if (count != null && (!writeBack || orders.syncUpstreamStock(shop, variant.product(), variant.id(),
-                    variant.code(), variant.race(), variant.sku(), count))) synced++;
+                    variant.code(), variant.race(), variant.sku(), count, sampledAt))) synced++;
             else failed++;
         }
         return new SyncResult(synced, failed);
@@ -100,7 +102,7 @@ class MonitorUpstream {
             if (!count.matches("[0-9]{1,10}")) return null;
             return (int) Math.min(Long.parseLong(count), 999_999);
         } catch (AiviphaoClient.Failure failure) {
-            return null;
+            return failure.rejected() ? 0 : null;
         }
     }
 

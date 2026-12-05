@@ -43,6 +43,7 @@ const emit = defineEmits<{
 
 const rechargeModes = { upstream_api: modeNames.upstream_api, manual: modeNames.manual }
 const automaticStockMode = (mode: DeliveryMode | '') => mode !== 'manual'
+const productStockIsAutomatic = computed(() => draft.productType === 'digital' && automaticStockMode(draft.deliveryMode))
 const maxStock = 2_147_483_647
 const maxPriceCents = 999_999_999
 const maxCoverBytes = 1024 * 1024
@@ -118,6 +119,7 @@ const previewPrice = computed(() => {
 const previewImage = computed(() => draft.imageUrl || (variantMode.value ? variants.find(row => row.imageUrl)?.imageUrl : '') || '')
 const variantIssue = computed(() => variantFormError.value || (!variantStructureChanged.value && props.fieldErrors?.variants))
 const stockMessage = computed(() => {
+  if (stock.value === null && productStockIsAutomatic.value) return '自动计算'
   if (stock.value === null) return '待填写库存'
   return stock.value === 0 ? '缺货' : '库存 ' + stock.value.toLocaleString('zh-CN') + ' 件'
 })
@@ -370,21 +372,24 @@ function validateVariants(): { items: ProductVariant[]; firstInvalid?: string } 
     else if (seenNames.has(normalizedName)) errors.name = '款式名称已存在。'
     seenNames.add(normalizedName)
     if (priceCents === null) errors.price = '请输入 0.01–9,999,999.99 元，最多两位小数。'
-    if (quantity === null) errors.stock = '请输入 0–2,147,483,647 的整数。'
+    const automatic = draft.productType === 'digital' && automaticStockMode(variant.deliveryMode || draft.deliveryMode)
+    if (quantity === null && !automatic) errors.stock = '请输入 0–2,147,483,647 的整数。'
     for (const field of fields) clearVariantError(variant, field)
     variantErrors[variant.key] = { ...variantErrors[variant.key], ...errors }
     const invalid = fields.find(field => errors[field])
     if (invalid) firstInvalid ??= `#p0-variant-${variant.key}-${invalid}`
-    if (priceCents !== null && quantity !== null) {
+    if (priceCents !== null && (quantity !== null || automatic)) {
       const digital = draft.productType === 'digital' ? {
         warrantyTag: variant.warrantyTag, badgeText: variant.badgeText, deliveryMode: variantModeFor(variant),
         deliveryKind: variant.deliveryKind, upstreamCode: variant.upstreamCode, upstreamRace: variant.upstreamRace,
         upstreamSkuJson: variant.upstreamSkuJson, buyerFieldsJson: variant.buyerFieldsJson,
       } : {}
-      items.push({ id: variant.id, name, priceCents, stock: quantity, imageUrl: variant.imageUrl, ...digital })
+      items.push({ id: variant.id, name, priceCents, stock: quantity ?? 0, imageUrl: variant.imageUrl, ...digital })
     }
   })
-  if (!firstInvalid && stock.value === null) {
+  const hasAutomaticVariants = draft.productType === 'digital'
+    && variants.some(variant => automaticStockMode(variant.deliveryMode || draft.deliveryMode))
+  if (!firstInvalid && stock.value === null && !hasAutomaticVariants) {
     variantFormError.value = '所有款式的库存总和不能超过 2,147,483,647 件。'
     firstInvalid = '#p0-variants-error'
   }
@@ -401,7 +406,7 @@ function submit(event: SubmitEvent) {
 
   if (name.length < 1 || name.length > 80) errors.name = '请输入 1–80 个字符的商品名称。'
   if (!variantMode.value && priceCents === null) errors.price = '请输入 0.01–9,999,999.99 元，最多两位小数。'
-  if (!variantMode.value && stockCount === null) errors.stock = '请输入 0–2,147,483,647 的整数。'
+  if (!variantMode.value && stockCount === null && !productStockIsAutomatic.value) errors.stock = '请输入 0–2,147,483,647 的整数。'
   if (draft.description.length > 500) errors.description = '商品简介最多 500 个字符。'
 
   const fields: Field[] = ['name', 'description', 'price', 'stock']
@@ -415,12 +420,12 @@ function submit(event: SubmitEvent) {
     return
   }
 
-  if (priceCents === null || stockCount === null) return
+  if (priceCents === null || (stockCount === null && !productStockIsAutomatic.value)) return
   action.value = event.submitter instanceof HTMLButtonElement && event.submitter.value === 'publish' ? 'publish' : 'save'
   emit('save', {
     name,
     priceCents,
-    stock: stockCount,
+    stock: stockCount ?? 0,
     imageUrl: draft.imageUrl,
     description: draft.description.trim(),
     published: action.value === 'publish' || Boolean(props.product?.published),

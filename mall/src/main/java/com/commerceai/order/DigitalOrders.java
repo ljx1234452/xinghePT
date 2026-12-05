@@ -1,6 +1,7 @@
 package com.commerceai.order;
 
 import com.commerceai.product.DigitalProductFields;
+import com.commerceai.upstream.AiviphaoClient;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -16,12 +17,21 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
 import static com.commerceai.order.DigitalShopSettings.bad;
@@ -45,9 +55,15 @@ class DigitalOrders {
     private final PaymentReceipts receipts;
     private final JsonMapper json;
     private final ApplicationEventPublisher events;
+    private final AiviphaoClient upstream;
+    private final UpstreamProbeSlots probeSlots;
+    private final TransactionTemplate placeTx;
+    private static final Semaphore PROBE_SLOTS = new Semaphore(4);
+    private static final ConcurrentHashMap<String, ProbeFlight> PROBES = new ConcurrentHashMap<>();
 
     DigitalOrders(DigitalOrderStore store, JdbcTemplate jdbc, DigitalShopSettings settings, CartService cart, JsonMapper json,
-                  ApplicationEventPublisher events, FixedPaymentQr paymentQr, PaymentReceipts receipts) {
+                  ApplicationEventPublisher events, FixedPaymentQr paymentQr, PaymentReceipts receipts,
+                  AiviphaoClient upstream, UpstreamProbeSlots probeSlots, PlatformTransactionManager transactions) {
         this.store = store;
         this.jdbc = jdbc;
         this.settings = settings;
@@ -56,10 +72,31 @@ class DigitalOrders {
         this.events = events;
         this.paymentQr = paymentQr;
         this.receipts = receipts;
+        this.upstream = upstream;
+        this.probeSlots = probeSlots;
+        this.placeTx = new TransactionTemplate(transactions);
+        this.placeTx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
-    @Transactional(isolation = Isolation.READ_COMMITTED)
     BuyerView place(String customer, Place input) {
+        String request = uuid(input.requestId(), "订单请求编号");
+        uuid(input.productId(), "商品编号");
+        uuid(input.variantId(), "规格编号");
+        String shop = DigitalShopSettings.text(input.shopId(), 32, "店铺编号");
+        String phone = DigitalShopSettings.text(input.phone(), 11, "手机号");
+        if (!phone.matches("1[0-9]{10}")) throw bad("请输入 11 位手机号");
+        if (input.quantity() < 1 || input.quantity() > 100) throw bad("请核对购买数量");
+        DigitalShopSettings.channel(input.paymentChannel());
+        String guestHash = customer == null ? tokenHash(input.guestQueryToken()) : null;
+        if (customer == null && guestHash == null) throw bad("游客查单凭证格式无效");
+        boolean replay = customer == null
+                ? Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM mall_order WHERE order_type = 'digital' AND shop_id = ? AND guest_query_token_hash = ? AND request_id = ?)", Boolean.class, shop, guestHash, request))
+                : Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM mall_order WHERE order_type = 'digital' AND customer_id = ? AND request_id = ?)", Boolean.class, customer, request));
+        if (!replay) probeForOrder(input, shop);
+        return placeTx.execute(status -> placeInTransaction(customer, input));
+    }
+
+    private BuyerView placeInTransaction(String customer, Place input) {
         String request = uuid(input.requestId(), "订单请求编号");
         String productId = uuid(input.productId(), "商品编号");
         String variantId = uuid(input.variantId(), "规格编号");
@@ -102,6 +139,19 @@ class DigitalOrders {
                 """, (row, index) -> new CatalogVariant(row.getString(1), row.getInt(2), row.getInt(3),
                         row.getString(4), row.getString(5), row.getString(6), row.getString(7), row.getString(8), row.getString(9)),
                 productId, variantId).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        if (Set.of("local_then_upstream", "local_pool", "upstream_api").contains(variant.mode())) {
+            store.recalculateProduct(shopId, productId);
+            product = jdbc.query("""
+                    SELECT name, stock, usage_guide FROM product WHERE tenant_id = ? AND id = ? AND published = TRUE AND product_type = 'digital' FOR UPDATE
+                    """, (row, index) -> new CatalogProduct(row.getString(1), row.getInt(2), row.getString(3)), shopId, productId)
+                    .stream().findFirst().orElseThrow(DigitalOrders::notFound);
+            variant = jdbc.query("""
+                    SELECT name, stock, price_cents, delivery_mode, delivery_kind, upstream_code, upstream_race,
+                           upstream_sku_json, buyer_fields_json FROM product_variant WHERE product_id = ? AND id = ? FOR UPDATE
+                    """, (row, index) -> new CatalogVariant(row.getString(1), row.getInt(2), row.getInt(3),
+                    row.getString(4), row.getString(5), row.getString(6), row.getString(7), row.getString(8), row.getString(9)), productId, variantId)
+                    .stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        }
         int quantity = input.quantity();
         if (variant.stock() < quantity || product.stock() < quantity) throw conflict("可售库存不足，请调整数量");
         if (input.confirmedPrice() != null && input.confirmedPrice() != variant.price())
@@ -128,9 +178,91 @@ class DigitalOrders {
                 INSERT INTO mall_order_line (order_number, line_number, product_id, variant_id, shop_name,
                     item_name, variant_name, price_cents, quantity) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
                 """, number, productId, variantId, shopName, product.name(), variant.name(), variant.price(), quantity);
-        store.reduceStock(shopId, productId, variantId, quantity);
+        store.reduceStock(shopId, productId, variantId, number, quantity);
         return buyerView(store.lock(shopId, number));
     }
+
+    private void probeForOrder(Place input, String shop) {
+        String product = uuid(input.productId(), "商品编号");
+        String variant = uuid(input.variantId(), "规格编号");
+        var target = jdbc.query("""
+                SELECT v.delivery_mode, v.upstream_code, v.upstream_race, v.upstream_sku_json
+                FROM product p JOIN product_variant v ON v.product_id = p.id
+                WHERE p.tenant_id = ? AND p.id = ? AND v.id = ? AND p.published = TRUE AND p.product_type = 'digital'
+                """, (row, index) -> new ProbeTarget(row.getString(1), row.getString(2), row.getString(3), row.getString(4)),
+                shop, product, variant).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        String mode = target.mode();
+        if (!Set.of("upstream_api", "local_then_upstream", "local_pool").contains(mode)) return;
+        int local = 0;
+        if ("local_pool".equals(mode) || "local_then_upstream".equals(mode)) {
+            local = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM local_card_key WHERE shop_id = ? AND product_id = ?
+                      AND (variant_id = ? OR variant_id IS NULL) AND status = 'available'
+                    """, Integer.class, shop, product, variant);
+        }
+        if ("local_pool".equals(mode)) {
+            if (local < input.quantity()) throw conflict("本地库存不足，请调整购买数量");
+            return;
+        }
+        if ("local_then_upstream".equals(mode) && local >= input.quantity()) return;
+        if (target.code() == null || target.code().isBlank() || !upstream.availableFor(shop))
+            throw conflict("上游库存暂不可用，请稍后重试");
+        String race = target.race();
+        Map<String, String> sku = DigitalProductFields.sku(target.sku());
+        String skuKey = json.writeValueAsString(sku);
+        String probeKey = upstream.account() + "|" + target.code() + "|" + Objects.toString(race, "") + "|" + skuKey;
+        ProbeValue probe = singleFlightInventory(probeKey, target.code(), race, sku);
+        if (!store.syncUpstreamStock(shop, product, variant, target.code(), race, target.sku(), probe.count(), probe.sampledAt()))
+            throw conflict("商品上游绑定已变化，请刷新后重试");
+        if (probe.count() < input.quantity()) throw conflict("上游库存不足，请调整数量");
+    }
+
+    private ProbeValue singleFlightInventory(String key, String code, String race, Map<String, String> sku) {
+        if (PROBES.size() >= 64 && !PROBES.containsKey(key)) throw conflict("上游库存核验繁忙，请稍后重试");
+        ProbeFlight fresh = new ProbeFlight();
+        ProbeFlight flight = PROBES.putIfAbsent(key, fresh);
+        boolean owner = flight == null;
+        if (owner) flight = fresh;
+        if (!owner && flight.waiters.incrementAndGet() > 8) {
+            flight.waiters.decrementAndGet();
+            throw conflict("同一商品库存核验请求过多，请稍后重试");
+        }
+        if (owner) {
+            try {
+                if (!PROBE_SLOTS.tryAcquire(100, TimeUnit.MILLISECONDS)) throw conflict("上游库存核验繁忙，请稍后重试");
+                UpstreamProbeSlots.Lease lease = null;
+                try {
+                    lease = probeSlots.acquire();
+                    if (lease == null) throw conflict("上游库存核验繁忙，请稍后重试");
+                    Instant sampledAt = Instant.now();
+                    var response = upstream.inventoryForOrder(code, race, sku, Duration.ofSeconds(3));
+                    String value = response.path("count").asString("");
+                    if (!value.matches("[0-9]{1,10}")) throw conflict("上游库存暂不可确认，请稍后重试");
+                    flight.result.complete(new ProbeValue((int) Math.min(Long.parseLong(value), 999_999), sampledAt));
+                } finally {
+                    probeSlots.release(lease);
+                    PROBE_SLOTS.release();
+                }
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                flight.result.completeExceptionally(error);
+            } catch (AiviphaoClient.Failure error) {
+                if (error.rejected()) flight.result.complete(new ProbeValue(0, Instant.now()));
+                else flight.result.completeExceptionally(error);
+            } catch (RuntimeException error) { flight.result.completeExceptionally(error); }
+            finally { PROBES.remove(key, flight); }
+        }
+        try { return flight.result.get(3, TimeUnit.SECONDS); }
+        catch (Exception error) { throw conflict("上游库存核验失败或超时，请稍后重试"); }
+        finally { if (!owner) flight.waiters.decrementAndGet(); }
+    }
+
+    private static final class ProbeFlight {
+        final CompletableFuture<ProbeValue> result = new CompletableFuture<>();
+        final AtomicInteger waiters = new AtomicInteger();
+    }
+    private record ProbeValue(int count, Instant sampledAt) {}
+    private record ProbeTarget(String mode, String code, String race, String sku) {}
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     void claim(String customer, String number, String token) {
