@@ -172,6 +172,23 @@ public interface ProductMapper {
             """)
     void deleteVariants(@Param("tenantId") String tenantId, @Param("productId") String productId);
 
+    @Delete("DELETE v FROM product_variant v JOIN product p ON p.id = v.product_id WHERE p.tenant_id = #{tenantId} AND p.id = #{productId} AND v.id = #{variantId}")
+    void deleteVariant(@Param("tenantId") String tenantId, @Param("productId") String productId, @Param("variantId") String variantId);
+
+    @Update("""
+            UPDATE product_variant SET name = #{variant.name}, price_cents = #{variant.priceCents}, stock = #{variant.stock},
+                image_url = #{variant.imageUrl}, position = #{position}, warranty_tag = #{variant.warrantyTag},
+                badge_text = #{variant.badgeText}, delivery_mode = #{variant.deliveryMode}, delivery_kind = #{variant.deliveryKind},
+                upstream_code = #{variant.upstreamCode}, upstream_race = #{variant.upstreamRace},
+                upstream_sku_json = #{variant.upstreamSkuJson}, buyer_fields_json = #{variant.buyerFieldsJson}
+            WHERE product_id = #{productId} AND id = #{variant.id}
+            """)
+    void updateVariant(@Param("productId") String productId, @Param("variant") ProductVariant variant,
+                       @Param("position") int position);
+
+    @Update("UPDATE product_variant SET upstream_stock_snapshot = NULL, upstream_stock_checked_at = NULL, upstream_stock_version = upstream_stock_version + 1 WHERE product_id = #{productId} AND id = #{variantId}")
+    void invalidateUpstreamBinding(@Param("productId") String productId, @Param("variantId") String variantId);
+
     @Insert("""
             INSERT INTO product_variant (id, product_id, name, price_cents, stock, image_url, position,
                     warranty_tag, badge_text, delivery_mode, delivery_kind, upstream_code, upstream_race, upstream_sku_json, buyer_fields_json)

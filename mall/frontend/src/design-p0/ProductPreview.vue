@@ -83,7 +83,7 @@ const imageAlt = computed(() => [
   '商品图片',
 ].filter(Boolean).join(' '))
 const stockLabel = computed(() => {
-  if (activeStock.value === 0) return '暂时缺货 · 12小时内补货'
+  if (activeStock.value <= 0) return '暂时缺货 · 12小时内补货'
   return merchant ? `有货 · 库存 ${activeStock.value.toLocaleString('zh-CN')} 件` : '有货'
 })
 const description = computed(() => product.description.trim())
@@ -207,7 +207,7 @@ async function copyLink() {
             >{{ product.name }}</component>
             <div class="detail-pricing" aria-live="polite" aria-atomic="true">
               <p class="detail-price">{{ formatPrice(activePrice) }}</p>
-              <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock === 0 }">{{ stockLabel }}</p>
+              <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock <= 0 }">{{ stockLabel }}</p>
             </div>
             <p v-if="isDigital && (activeVariant?.warrantyTag || product.warrantyTag)" class="digital-warranty">
               {{ activeVariant?.warrantyTag || product.warrantyTag }}
@@ -227,7 +227,7 @@ async function copyLink() {
                 >
                 <span class="detail-variant-name">{{ variant.name }}</span>
                 <span v-if="variant.badgeText" class="digital-warranty">{{ variant.badgeText }}</span>
-                <span v-if="variant.stock === 0" class="detail-variant-stock">缺货</span>
+                <span v-if="variant.stock <= 0" class="detail-variant-stock">缺货</span>
               </label>
             </div>
           </fieldset>

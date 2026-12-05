@@ -42,6 +42,7 @@ const emit = defineEmits<{
 }>()
 
 const rechargeModes = { upstream_api: modeNames.upstream_api, manual: modeNames.manual }
+const automaticStockMode = (mode: DeliveryMode | '') => mode !== 'manual'
 const maxStock = 2_147_483_647
 const maxPriceCents = 999_999_999
 const maxCoverBytes = 1024 * 1024
@@ -588,12 +589,12 @@ function submit(event: SubmitEvent) {
               </label>
               <input
                 id="p0-product-stock" v-model="draft.stock" class="field-control" name="stock"
-                type="text" inputmode="numeric" placeholder="12" required :disabled="busy"
+                type="text" inputmode="numeric" placeholder="自动计算" required :disabled="busy || (draft.productType === 'digital' && automaticStockMode(draft.deliveryMode))"
                 :aria-invalid="fieldError('stock') ? true : undefined"
                 :aria-describedby="fieldError('stock') ? 'p0-stock-error' : 'p0-stock-hint'" @input="clearError('stock')"
               />
               <p v-if="fieldError('stock')" id="p0-stock-error" class="field-error">{{ fieldError('stock') }}</p>
-              <p v-else id="p0-stock-hint" class="field-hint">填写 0 时显示缺货</p>
+              <p v-else id="p0-stock-hint" class="field-hint">{{ draft.productType === 'digital' && automaticStockMode(draft.deliveryMode) ? '库存由真实卡密与上游库存自动计算' : '填写 0 时显示缺货' }}</p>
             </div>
           </div>
           <div v-else class="editor-card-content variant-section">
@@ -653,7 +654,8 @@ function submit(event: SubmitEvent) {
                       <label :for="`p0-variant-${variant.key}-stock`" class="field-label">库存（件）</label>
                       <input
                         :id="`p0-variant-${variant.key}-stock`" v-model="variant.stock" type="text" inputmode="numeric"
-                        class="field-control variant-number" placeholder="12" required
+                        class="field-control variant-number" placeholder="自动计算" required
+                        :disabled="draft.productType === 'digital' && automaticStockMode(variant.deliveryMode || draft.deliveryMode)"
                         :aria-invalid="variantFieldError(variant, index, 'stock') ? true : undefined"
                         :aria-describedby="variantFieldError(variant, index, 'stock') ? `p0-variant-${variant.key}-stock-error` : undefined"
                         @input="clearVariantError(variant, 'stock')"
@@ -661,6 +663,7 @@ function submit(event: SubmitEvent) {
                       <p v-if="variantFieldError(variant, index, 'stock')" :id="`p0-variant-${variant.key}-stock-error`" class="field-error">
                         {{ variantFieldError(variant, index, 'stock') }}
                       </p>
+                      <p v-else-if="draft.productType === 'digital' && automaticStockMode(variant.deliveryMode || draft.deliveryMode)" class="field-hint">由真实卡密与上游库存自动计算</p>
                     </div>
                   </div>
                   <fieldset v-if="draft.productType === 'digital'" class="digital-editor-fields digital-editor-wide">

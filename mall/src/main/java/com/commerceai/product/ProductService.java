@@ -106,8 +106,24 @@ public class ProductService {
         if (variants == null) {
             variants = mapper.findVariants(tenantId, id);
         } else {
-            mapper.deleteVariants(tenantId, id);
-            insertVariants(tenantId, id, variants);
+            var oldById = new java.util.HashMap<String, ProductVariant>();
+            previousVariants.forEach(item -> oldById.put(item.id(), item));
+            var retained = new HashSet<String>();
+            for (int position = 0; position < variants.size(); position++) {
+                ProductVariant next = variants.get(position);
+                ProductVariant old = oldById.get(next.id());
+                if (old == null) mapper.insertVariant(tenantId, id, next, position);
+                else {
+                    retained.add(next.id());
+                    mapper.updateVariant(id, next, position);
+                    if (!Objects.equals(old.upstreamCode(), next.upstreamCode())
+                            || !Objects.equals(old.upstreamRace(), next.upstreamRace())
+                            || !Objects.equals(old.upstreamSkuJson(), next.upstreamSkuJson()))
+                        mapper.invalidateUpstreamBinding(id, next.id());
+                }
+            }
+            for (ProductVariant old : previousVariants) if (!retained.contains(old.id()))
+                mapper.deleteVariant(tenantId, id, old.id());
         }
 
         var state = mapper.findWriteState(tenantId, id).orElseThrow(ProductService::productNotFound);
@@ -290,7 +306,9 @@ public class ProductService {
         boolean hasVariants = variants != null && !variants.isEmpty();
         int priceCents = hasVariants ? variants.stream().mapToInt(ProductVariant::priceCents).min().orElseThrow()
                 : request.price().movePointRight(2).intValueExact();
-        long stock = hasVariants ? variants.stream().mapToLong(ProductVariant::stock).sum() : request.stock();
+        boolean automaticProductStock = "digital".equals(type) && !"manual".equals(mode);
+        long stock = hasVariants ? variants.stream().mapToLong(ProductVariant::stock).sum()
+                : (automaticProductStock ? (previous == null ? 0 : previous.stock()) : request.stock());
         if (stock > Integer.MAX_VALUE) throw badRequest("款式总库存不能超过 2,147,483,647");
         String description = request.description() == null ? "" : request.description().strip();
         return new Product(id, request.name(), priceCents, (int) stock, request.published(),
@@ -325,8 +343,10 @@ public class ProductService {
             if (recharge && !RECHARGE_MODES.contains(inheritedMode)) inheritedMode = "upstream_api";
             String mode = option(request.deliveryMode(), inheritedMode, DELIVERY_MODES, "规格发货方式无效");
             if (recharge && !RECHARGE_MODES.contains(mode)) throw badRequest("直充规格请选择上游或手动发货");
+            int savedStock = "digital".equals(defaultMode) && !"manual".equals(mode)
+                    ? (previous == null ? 0 : previous.stock()) : request.stock();
             variants.add(new ProductVariant(id, request.name(), request.price().movePointRight(2).intValueExact(),
-                    request.stock(), image, textOr(request.warrantyTag(), previous == null ? "" : previous.warrantyTag()),
+                    savedStock, image, textOr(request.warrantyTag(), previous == null ? "" : previous.warrantyTag()),
                     textOr(request.badgeText(), previous == null ? "" : previous.badgeText()), mode, kind,
                     textOr(request.upstreamCode(), previous == null ? null : previous.upstreamCode()),
                     textOr(request.upstreamRace(), previous == null ? null : previous.upstreamRace()),
