@@ -63,7 +63,8 @@ class PublicCatalogCache {
         try {
             String generation = generation(shop);
             if (generation != null) {
-                key = shopPrefix(shop) + generation + ":" + resource;
+                // Share invalidation with the previous version while keeping incompatible views separate.
+                key = shopPrefix(shop) + generation + ":v2:" + resource;
                 String cached = redis.opsForValue().get(key);
                 if (cached != null) {
                     T data = json.readValue(cached, type);

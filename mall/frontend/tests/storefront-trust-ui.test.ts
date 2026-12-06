@@ -1,6 +1,7 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Product, ProductVariant } from '../src/design-p0/model'
+import ProductPreview from '../src/design-p0/ProductPreview.vue'
 import PublicShop from '../src/design-p0/PublicShop.vue'
 import StorefrontFooter from '../src/design-p0/StorefrontFooter.vue'
 import StorefrontSupportWidget from '../src/design-p0/StorefrontSupportWidget.vue'
@@ -102,6 +103,50 @@ it('renders semantic badges and limits featured icons to at most two in-stock it
   expect(cards[3].text()).toContain('库存 即将售罄')
   expect(cards[3].text()).toContain('人工发货')
   expect(cards[3].text()).toContain('质保7天')
+})
+
+it('keeps a stocked SKU without payment codes out of storefront purchase controls', async () => {
+  const unavailable = makeProduct({
+    id: 'without-payment',
+    name: '待补收款码',
+    stock: 3419,
+    paymentAvailable: false,
+    sellable: false,
+    variants: [{
+      id: 'v1', name: '标准版', priceCents: 2000, stock: 3419, imageUrl: '',
+      paymentAvailable: false, sellable: false,
+    }],
+  })
+  const catalog = mount(PublicShop, {
+    props: {
+      shopName: '星河数字店', products: [unavailable, makeProduct()], keyword: '',
+      inStock: false, loading: false, detailHref: id => `#shop/a/${id}`,
+    },
+  })
+  const unavailableCard = catalog.get('a[href="#shop/a/without-payment"]')
+  expect(unavailableCard.get('.badge-stock-out').text()).toBe('暂不可售')
+  expect(unavailableCard.find('.product-featured-icon').exists()).toBe(false)
+  await catalog.setProps({ inStock: true })
+  expect(catalog.find('a[href="#shop/a/without-payment"]').exists()).toBe(false)
+
+  const fetch = vi.fn().mockResolvedValue(reply({}, 401))
+  vi.stubGlobal('fetch', fetch)
+  vi.stubGlobal('IntersectionObserver', class {
+    observe() {}
+    disconnect() {}
+  })
+  const detail = mount(ProductPreview, {
+    props: {
+      product: unavailable, shopName: '星河数字店', merchant: false,
+      listHref: '#shop/a', purchaseShop: 'a',
+    },
+  })
+  await flushPromises()
+  expect(detail.get('.detail-stock').text()).toBe('暂不可售')
+  expect(detail.get('.digital-buybar-price').text()).toContain('20')
+  expect(detail.get('.digital-buybar button').attributes('disabled')).toBeDefined()
+  expect(detail.get('.digital-hero-purchase').find('button[type="submit"]').exists()).toBe(false)
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/api/customer/session'])
 })
 
 it('shows a single primary submit button with channel switcher and real fulfillment facts in DigitalPurchase', async () => {

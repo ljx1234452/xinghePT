@@ -30,10 +30,17 @@ export interface BuyerField { name: string; label: string; required: boolean; pl
 export interface PaymentInfo { wechatEnabled: boolean; alipayEnabled: boolean; paymentNotice: string; contactWechat: string; fixedAmount: boolean }
 export interface Settings {
   wechatQrUrl: string | null; alipayQrUrl: string | null; paymentNotice: string; contactWechat: string
-  notifyWebhookUrl: string | null; lowBalanceThresholdCents: number
+  notifyWebhookUrl: string | null; lowBalanceThresholdCents: number; backupNotifyWebhookUrl?: string; backupNotifyConfigured?: boolean
 }
 
 export type OrderCloseKind = 'expired' | 'merchant_cancelled' | 'refunded'
+
+export const buyerProgressOptions = {
+  checking: '商家正在核实订单',
+  arranging_delivery: '商家正在安排交付',
+  checking_refund: '商家正在核对退款进度',
+}
+export type BuyerProgressCode = keyof typeof buyerProgressOptions
 
 export interface BuyerOrder {
   number: string; shopId: string; shopName: string; productId: string; itemName: string; variantName: string
@@ -42,13 +49,15 @@ export interface BuyerOrder {
   deliveryNote: string | null; usageGuide: string | null; maskedRecipient: string | null; createdAt: string
   buyerMarkedPaidAt: string | null; confirmedPaidAt: string | null; deliveredAt: string | null
   paymentQrId: string | null; paymentReviewRequired: boolean; paymentExpiresAt: string
-  merchantViewedAt: string | null; closedAt: string | null; closeKind: OrderCloseKind | null; cancelReason: string | null
+  buyerProgress?: string | null; nextReplyAt?: string | null
+  merchantViewedAt: string | null; closedAt: string | null; closeKind: OrderCloseKind | null
 }
 
 export interface PublicOrderLookupView {
   orderNumber: string; status: DigitalStatus; productTitle: string; variantName: string
   quantity: number; totalCents: number; createdAt: string; paidReportedAt: string | null
   confirmedAt: string | null; deliveredAt: string | null; canViewSecretWithGuestToken: boolean
+  buyerProgress?: string | null; nextReplyAt?: string | null
 }
 
 export interface MerchantOrder {
@@ -59,6 +68,7 @@ export interface MerchantOrder {
   deliveredAt: string | null; verifiedBy: string | null; verificationNote: string | null; upstreamRequestNo: string | null
   upstreamTradeNo: string | null; upstreamCostCents: number | null; upstreamStatus: string | null; upstreamError: string | null
   resolvedBy: string | null; resolutionNote: string | null; paymentQrLabel: string | null
+  exceptionStatus?: 'open' | 'claimed' | 'resolved' | null; exceptionKind?: string | null
   closedAt: string | null; closeKind: OrderCloseKind | null; cancelReason: string | null; refundPreviousStatus: DigitalStatus | null
 }
 

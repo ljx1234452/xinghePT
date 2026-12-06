@@ -53,6 +53,15 @@ class MonitorNotifications {
                 """, shop, title, text, route, color, category);
     }
 
+    void enqueueException(String shop, String number, boolean escalation, String key) {
+        jdbc.update("""
+                INSERT INTO monitor_notification (shop_id, title, detail, route, color, event_key)
+                VALUES (?, ?, ?, ?, 'red', ?)
+                ON DUPLICATE KEY UPDATE event_key = monitor_notification.event_key
+                """, shop, escalation ? "已付款待交付异常尚未认领" : "已付款订单需要处理",
+                "请在商家后台查看并处理订单 " + number, "digital/orders/" + number, key);
+    }
+
     List<Delivery> recent(String shop) {
         return jdbc.query("""
                 SELECT id, title, status, attempts, created_at FROM monitor_notification WHERE shop_id = ?
@@ -84,15 +93,15 @@ class MonitorNotifications {
 
     void sendDue() {
         List<Message> due = jdbc.query("""
-                SELECT n.id, n.shop_id, n.title, n.detail, n.route, n.color, n.attempts
-                FROM monitor_notification n JOIN platform_shop s ON s.id = n.shop_id AND s.enabled = TRUE
-                WHERE n.status IN ('pending', 'sending', 'waiting_config') AND n.next_at <= CURRENT_TIMESTAMP(6)
+                SELECT n.id, n.shop_id, n.title, n.detail, n.route, n.color, n.attempts, n.event_key
+                FROM monitor_notification n JOIN platform_shop s ON s.id = n.shop_id
+                WHERE (s.enabled = TRUE OR n.event_key LIKE 'fulfillment:%') AND n.status IN ('pending', 'sending', 'waiting_config') AND n.next_at <= CURRENT_TIMESTAMP(6)
                   AND NOT EXISTS (SELECT 1 FROM monitor_notification earlier
                     WHERE earlier.shop_id = n.shop_id AND earlier.alert_category = n.alert_category AND earlier.id < n.id
                       AND earlier.status IN ('pending', 'sending', 'waiting_config'))
                 ORDER BY n.next_at, n.id LIMIT 8
                 """, (row, index) -> new Message(row.getLong(1), row.getString(2), row.getString(3), row.getString(4),
-                row.getString(5), row.getString(6), row.getInt(7)));
+                row.getString(5), row.getString(6), row.getInt(7), row.getString(8)));
         for (Message message : due) {
             if (Thread.currentThread().isInterrupted()) return;
             String token = UUID.randomUUID().toString();
@@ -102,7 +111,9 @@ class MonitorNotifications {
                     WHERE id = ? AND status IN ('pending', 'sending', 'waiting_config') AND next_at <= CURRENT_TIMESTAMP(6)
                     """, token, message.id()) == 0) continue;
 
-            var result = notify.deliver(message.shop(), message.title(), message.detail(), message.route(), message.color());
+            var result = message.eventKey() != null && message.eventKey().startsWith("fulfillment:escalation:")
+                    ? notify.deliver(message.shop(), message.title(), message.detail(), message.route(), message.color(), true)
+                    : notify.deliver(message.shop(), message.title(), message.detail(), message.route(), message.color());
             int attempts = message.attempts() + 1;
             switch (result) {
                 case SENT -> jdbc.update("""
@@ -138,5 +149,5 @@ class MonitorNotifications {
     void stop() { worker.shutdownNow(); }
 
     record Delivery(long id, String title, String status, int attempts, Instant createdAt) {}
-    private record Message(long id, String shop, String title, String detail, String route, String color, int attempts) {}
+    private record Message(long id, String shop, String title, String detail, String route, String color, int attempts, String eventKey) {}
 }

@@ -16,6 +16,7 @@ const products = shallowRef<CardProduct[]>([])
 const variants = shallowRef<NonNullable<CardProduct['variants']>>([])
 const preview = shallowRef<{ code: Code; url: string }>()
 const error = shallowRef('')
+const feedback = shallowRef('')
 const image = shallowRef('')
 const busy = shallowRef(false)
 const uploadRevision = shallowRef(0)
@@ -29,7 +30,7 @@ async function load() {
 async function run(task: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
-  error.value = ''
+  error.value = feedback.value = ''
   try { await task() }
   catch (cause) { error.value = message(cause) }
   finally { busy.value = false }
@@ -91,6 +92,14 @@ function enable(code: Code) {
   })
 }
 
+function checkBuyerPayment(code: Code) {
+  void run(async () => {
+    const result = await merchant<{ available: boolean }>(props.session, 'payment-qrs/' + code.id + '/buyer-payment-check')
+    if (!result.available) throw new Error('买家付款页无法读取该渠道和金额的收款码')
+    feedback.value = '买家付款页可读取该渠道和金额的收款码'
+  })
+}
+
 function deactivate(code: Code, revoke: boolean) {
   return run(async () => {
     if (!window.confirm(revoke ? '旧单也会停止展示这张码。确定紧急撤销？' : '确定停止给新单分配？')) return
@@ -111,6 +120,7 @@ onMounted(() => run(async () => {
   <section class="digital-operation">
     <h2>固定金额收款码</h2>
     <p>图片由系统自动检查。收款码有变动时，请上传新图片。</p>
+    <p v-if="feedback" role="status">{{ feedback }}</p>
     <p v-if="error" class="digital-error" role="alert">{{ error }}</p>
     <form class="digital-fields" @submit.prevent="create">
       <label>收款码备注 <input v-model.trim="form.label" required maxlength="64" placeholder="支付宝 ¥90 主码" /></label>
@@ -154,6 +164,7 @@ onMounted(() => run(async () => {
       <div class="digital-actions">
         <button type="button" class="button secondary" :disabled="busy" @click="show(code)">预览</button>
         <button v-if="!code.enabled && !code.revoked" type="button" class="button primary" :disabled="busy" @click="enable(code)">检查并启用</button>
+        <button v-if="code.enabled" type="button" class="button secondary" :disabled="busy" @click="checkBuyerPayment(code)">验证买家付款页</button>
         <button v-if="code.enabled" type="button" class="button secondary" :disabled="busy" @click="deactivate(code, false)">停用</button>
         <button v-if="!code.revoked" type="button" class="button secondary" :disabled="busy" @click="deactivate(code, true)">紧急撤销</button>
       </div>

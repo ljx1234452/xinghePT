@@ -107,6 +107,9 @@ onUnmounted(() => { mounted = false })
           <div><strong>{{ item.itemName }}</strong><p class="subtle">{{ item.variantName ? item.variantName + ' · ' : '' }}{{ item.quantity }} 件</p></div>
           <strong class="numeric">{{ formatPrice(item.totalCents) }}</strong>
         </div>
+        <p v-if="item.buyerProgress" class="subtle">{{ item.buyerProgress }}
+          <template v-if="item.nextReplyAt"> · 下次答复 {{ dateTime(Date.parse(item.nextReplyAt)) }}</template>
+        </p>
         <footer class="order-card-footer">
           <time class="subtle numeric" :datetime="item.createdAt">{{ dateTime(Date.parse(item.createdAt)) }}</time>
           <a class="button secondary" :href="orderHref(item.number, shop)">查看订单 / 卡密</a>

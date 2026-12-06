@@ -54,6 +54,7 @@ class DigitalOrders {
     private final CartService cart;
     private final FixedPaymentQr paymentQr;
     private final PaymentReceipts receipts;
+    private final FulfillmentExceptionQueue exceptions;
     private final JsonMapper json;
     private final ApplicationEventPublisher events;
     private final AiviphaoClient upstream;
@@ -64,7 +65,7 @@ class DigitalOrders {
 
     DigitalOrders(DigitalOrderStore store, JdbcTemplate jdbc, DigitalShopSettings settings, CartService cart, JsonMapper json,
                   ApplicationEventPublisher events, FixedPaymentQr paymentQr, PaymentReceipts receipts,
-                  AiviphaoClient upstream, UpstreamProbeSlots probeSlots, PlatformTransactionManager transactions) {
+                  AiviphaoClient upstream, UpstreamProbeSlots probeSlots, PlatformTransactionManager transactions, FulfillmentExceptionQueue exceptions) {
         this.store = store;
         this.jdbc = jdbc;
         this.settings = settings;
@@ -73,6 +74,7 @@ class DigitalOrders {
         this.events = events;
         this.paymentQr = paymentQr;
         this.receipts = receipts;
+        this.exceptions = exceptions;
         this.upstream = upstream;
         this.probeSlots = probeSlots;
         this.placeTx = new TransactionTemplate(transactions);
@@ -81,8 +83,8 @@ class DigitalOrders {
 
     BuyerView place(String customer, Place input) {
         String request = uuid(input.requestId(), "订单请求编号");
-        uuid(input.productId(), "商品编号");
-        uuid(input.variantId(), "规格编号");
+        String product = uuid(input.productId(), "商品编号");
+        String variant = uuid(input.variantId(), "规格编号");
         String shop = DigitalShopSettings.text(input.shopId(), 32, "店铺编号");
         String phone = DigitalShopSettings.text(input.phone(), 11, "手机号");
         if (!phone.matches("1[0-9]{10}")) throw bad("请输入 11 位手机号");
@@ -90,11 +92,28 @@ class DigitalOrders {
         DigitalShopSettings.channel(input.paymentChannel());
         String guestHash = customer == null ? tokenHash(input.guestQueryToken()) : null;
         if (customer == null && guestHash == null) throw bad("游客查单凭证格式无效");
-        boolean replay = customer == null
-                ? Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM mall_order WHERE order_type = 'digital' AND shop_id = ? AND guest_query_token_hash = ? AND request_id = ?)", Boolean.class, shop, guestHash, request))
-                : Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM mall_order WHERE order_type = 'digital' AND customer_id = ? AND request_id = ?)", Boolean.class, customer, request));
-        DigitalOrderStore.ProbeEvidence evidence = replay ? null : probeForOrder(input, shop);
+        var existing = findReplay(customer, shop, request, guestHash);
+        if (existing.isPresent()) {
+            validateReplay(customer, input, existing.get(), shop, product, variant, phone, input.paymentChannel());
+            return buyerView(existing.get());
+        }
+        DigitalOrderStore.ProbeEvidence evidence;
+        try {
+            evidence = probeForOrder(input, shop);
+        } catch (ResponseStatusException error) {
+            var committed = findReplay(customer, shop, request, guestHash);
+            if (committed.isEmpty()) throw error;
+            validateReplay(customer, input, committed.get(), shop, product, variant, phone, input.paymentChannel());
+            return buyerView(committed.get());
+        }
         return placeTx.execute(status -> placeInTransaction(customer, input, evidence));
+    }
+
+    private Optional<DigitalOrderStore.Row> findReplay(String customer, String shop, String request, String guestHash) {
+        var orders = customer == null
+                ? store.orders("AND o.shop_id = ? AND o.guest_query_token_hash = ? AND o.request_id = ?", shop, guestHash, request)
+                : store.orders("AND o.customer_id = ? AND o.request_id = ?", customer, request);
+        return orders.stream().findFirst();
     }
 
     private BuyerView placeInTransaction(String customer, Place input, DigitalOrderStore.ProbeEvidence evidence) {
@@ -110,22 +129,20 @@ class DigitalOrders {
         if (customer == null && guestHash == null) throw bad("游客查单凭证格式无效");
         if (customer != null) cart.lockCustomer(customer);
 
-        String shopName = jdbc.query("""
-                SELECT name FROM platform_shop WHERE id = ? AND enabled = TRUE FOR UPDATE
-                """, (row, index) -> row.getString(1), shopId).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        var shop = jdbc.query("""
+                SELECT name, enabled FROM platform_shop WHERE id = ? FOR UPDATE
+                """, (row, index) -> new PlaceShop(row.getString(1), row.getBoolean(2)), shopId)
+                .stream().findFirst().orElseThrow(DigitalOrders::notFound);
         var previous = customer == null
                 ? store.orders("AND o.shop_id = ? AND o.guest_query_token_hash = ? AND o.request_id = ? FOR UPDATE OF o", shopId, guestHash, request)
                 : store.orders("AND o.customer_id = ? AND o.request_id = ?", customer, request);
         if (!previous.isEmpty()) {
             var existing = previous.getFirst();
-            if (customer == null && existing.customer() != null) throw conflict("订单请求已处理，请刷新订单状态");
-            var inputs = inputs(input.buyerInputs(), existing.snapshot().fields());
-            if (!existing.shop().equals(shopId) || !existing.product().equals(productId) || !existing.variant().equals(variantId)
-                    || !existing.phone().equals(phone) || existing.quantity() != input.quantity() || !existing.channel().equals(channel)
-                    || !existing.inputs().equals(inputs)) throw conflict("订单请求内容已变化，请重新提交");
+            validateReplay(customer, input, existing, shopId, productId, variantId, phone, channel);
             return buyerView(existing);
         }
 
+        if (!shop.enabled()) throw notFound();
         boolean fixed = paymentQr.configured(shopId);
         if (fixed && input.quantity() != 1) throw bad("定额支付每笔限购一件");
         var product = jdbc.query("""
@@ -160,7 +177,7 @@ class DigitalOrders {
         if ("direct_recharge".equals(variant.kind()) && quantity != 1) throw bad("每笔直充订单只能使用一个接收账号");
         long total = (long) variant.price() * quantity;
         String qrId = fixed ? paymentQr.pick(shopId, channel, productId, variantId, total, null, true) : null;
-        String legacyQr = fixed ? null : settings.get(shopId).qr(channel);
+        String legacyQr = fixed ? null : paymentQr.legacyImage(shopId, channel);
         if (fixed ? qrId == null : legacyQr == null) throw conflict("该规格暂无可用的付款方式，请联系店主");
         var fields = DigitalProductFields.fields(variant.buyerFields());
         var buyersInput = inputs(input.buyerInputs(), fields);
@@ -178,20 +195,36 @@ class DigitalOrders {
         jdbc.update("""
                 INSERT INTO mall_order_line (order_number, line_number, product_id, variant_id, shop_name,
                     item_name, variant_name, price_cents, quantity) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
-                """, number, productId, variantId, shopName, product.name(), variant.name(), variant.price(), quantity);
+                """, number, productId, variantId, shop.name(), product.name(), variant.name(), variant.price(), quantity);
         store.reduceStock(shopId, productId, variantId, number, quantity, evidence);
         return buyerView(store.lock(shopId, number));
+    }
+
+    private static void validateReplay(String customer, Place input, DigitalOrderStore.Row existing,
+                                       String shopId, String productId, String variantId, String phone, String channel) {
+        if (customer == null && existing.customer() != null) throw conflict("订单请求已处理，请刷新订单状态");
+        var inputs = inputs(input.buyerInputs(), existing.snapshot().fields());
+        if (!existing.shop().equals(shopId) || !existing.product().equals(productId) || !existing.variant().equals(variantId)
+                || !existing.phone().equals(phone) || existing.quantity() != input.quantity() || !existing.channel().equals(channel)
+                || (input.confirmedPrice() != null && (long) input.confirmedPrice() * input.quantity() != existing.totalCents())
+                || !existing.inputs().equals(inputs)) throw conflict("订单请求内容已变化，请重新提交");
     }
 
     private DigitalOrderStore.ProbeEvidence probeForOrder(Place input, String shop) {
         String product = uuid(input.productId(), "商品编号");
         String variant = uuid(input.variantId(), "规格编号");
         var target = jdbc.query("""
-                SELECT v.delivery_mode, v.upstream_code, v.upstream_race, v.upstream_sku_json, v.upstream_binding_version
+                SELECT v.delivery_mode, v.upstream_code, v.upstream_race, v.upstream_sku_json, v.upstream_binding_version, v.price_cents
                 FROM product p JOIN product_variant v ON v.product_id = p.id
+                JOIN platform_shop s ON s.id = p.tenant_id AND s.enabled = TRUE
                 WHERE p.tenant_id = ? AND p.id = ? AND v.id = ? AND p.published = TRUE AND p.product_type = 'digital'
-                """, (row, index) -> new ProbeTarget(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getLong(5)),
+                """, (row, index) -> new ProbeTarget(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getLong(5), row.getInt(6)),
                 shop, product, variant).stream().findFirst().orElseThrow(DigitalOrders::notFound);
+        if (input.confirmedPrice() != null && input.confirmedPrice() != target.price())
+            throw conflict("商品价格已变化，请刷新后重新确认");
+        if (paymentQr.configured(shop) && input.quantity() != 1) throw bad("定额支付每笔限购一件");
+        if (!paymentQr.hasAvailablePayment(shop, product, variant, (long) target.price() * input.quantity(), input.paymentChannel()))
+            throw conflict("该规格暂无可用的付款方式，请联系店主");
         String mode = target.mode();
         if (!Set.of("upstream_api", "local_then_upstream", "local_pool").contains(mode)) return null;
         int local = 0;
@@ -269,7 +302,7 @@ class DigitalOrders {
         volatile Instant startedAt;
     }
     private record ProbeValue(int count, Instant sampledAt) {}
-    private record ProbeTarget(String mode, String code, String race, String sku, long bindingVersion) {}
+    private record ProbeTarget(String mode, String code, String race, String sku, long bindingVersion, int price) {}
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     void claim(String customer, String number, String token) {
@@ -290,18 +323,15 @@ class DigitalOrders {
 
     DigitalShopSettings.PublicInfo paymentAvailability(String shop, String product, String variant) {
         var settingsForShop = settings.get(shop);
-        if (!paymentQr.configured(shop)) {
-            return new DigitalShopSettings.PublicInfo(settingsForShop.wechatQrUrl() != null,
-                    settingsForShop.alipayQrUrl() != null, null, null, settingsForShop.paymentNotice(), settingsForShop.contactWechat(), false);
-        }
+        boolean fixed = paymentQr.configured(shop);
         var price = jdbc.queryForList("""
                 SELECT v.price_cents FROM product p JOIN product_variant v ON v.product_id = p.id
                 WHERE p.tenant_id = ? AND p.id = ? AND v.id = ? AND p.published = TRUE AND p.product_type = 'digital'
                     AND p.stock > 0 AND v.stock > 0
                 """, Long.class, shop, product, variant).stream().findFirst().orElse(null);
-        boolean wechat = price != null && paymentQr.pick(shop, "wechat_qr", product, variant, price, null, false) != null;
-        boolean alipay = price != null && paymentQr.pick(shop, "alipay_qr", product, variant, price, null, false) != null;
-        return new DigitalShopSettings.PublicInfo(wechat, alipay, null, null, settingsForShop.paymentNotice(), settingsForShop.contactWechat(), true);
+        boolean wechat = price != null && paymentQr.hasAvailablePayment(shop, product, variant, price, "wechat_qr");
+        boolean alipay = price != null && paymentQr.hasAvailablePayment(shop, product, variant, price, "alipay_qr");
+        return new DigitalShopSettings.PublicInfo(wechat, alipay, null, null, settingsForShop.paymentNotice(), settingsForShop.contactWechat(), fixed);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -362,8 +392,16 @@ class DigitalOrders {
     }
 
     List<MerchantView> merchantOrders(String shop) {
-        return store.orders("AND o.shop_id = ? ORDER BY (o.status = 'paid_pending_confirm') DESC, o.created_at DESC LIMIT 200", shop)
+        return store.orders("AND o.shop_id = ? ORDER BY (c.status IN ('open', 'claimed')) DESC, (o.status = 'paid_pending_confirm') DESC, o.created_at DESC LIMIT 200", shop)
                 .stream().map(order -> merchantView(order, false)).toList();
+    }
+
+    List<MerchantView> merchantExceptions(String shop, int page) {
+        if (page < 0) throw bad("页码无效");
+        return store.orders("""
+                AND o.shop_id = ? AND c.status IN ('open', 'claimed')
+                ORDER BY c.escalation_due_at, o.number LIMIT 30 OFFSET ?
+                """, shop, page * 30L).stream().map(order -> merchantView(order, false)).toList();
     }
 
     MerchantView merchantOrder(String shop, String number) {
@@ -383,7 +421,8 @@ class DigitalOrders {
     MerchantView cancel(String shop, String number) {
         var order = store.lock(shop, number);
         if ("cancelled".equals(order.status())) return merchantView(order, true);
-        if (!"unpaid".equals(order.status()) && !"paid_pending_confirm".equals(order.status()))
+        if ((!"unpaid".equals(order.status()) && !"paid_pending_confirm".equals(order.status()))
+                || exceptions.confirmedPayment(number))
             throw conflict("当前订单已确认收款，请先核实履约及退款情况");
         store.cancel(order, "merchant_cancelled", null);
         return merchantView(store.lock(shop, number), true);
@@ -392,7 +431,7 @@ class DigitalOrders {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     MerchantView beginRefund(String shop, String number, BeginRefund input) {
         var order = store.lock(shop, number);
-        if ("refund_pending".equals(order.status())) return merchantView(order, true);
+        if ("refund_pending".equals(order.status())) throw conflict("退款已在处理中，请核对原渠道结果");
         boolean manual = "delivering".equals(order.status()) && "manual".equals(order.mode());
         boolean failed = "fulfill_failed".equals(order.status()) &&
                 (order.requestNo() == null || (order.upstreamStatus() != null && RESOLVED_PURCHASE_STATES.contains(order.upstreamStatus())));
@@ -428,17 +467,19 @@ class DigitalOrders {
         if ("cancelled".equals(order.status()) && "refunded".equals(order.closeKind())) return merchantView(order, true);
         if (!"refund_pending".equals(order.status())) throw conflict("请先启动退款并停止发货");
         if (!input.refunded()) throw bad("请先在收款渠道核对退款已成功");
-        String reason = DigitalShopSettings.text(input.reason(), 500, "关单说明");
-        if (reason.isBlank()) throw bad("请填写给买家的关单说明");
-        receipts.confirmOrderRefund(order, input.payment(), input.refundCents(), input.refundedAt(), input.refundReference(), operator);
+        String reason = DigitalShopSettings.text(input.reason(), 500, "关单备注");
+        if (reason.isBlank()) throw bad("请填写退款关单备注");
+        String reference = receipts.confirmOrderRefund(order, input.payment(), input.refundCents(),
+                input.refundedAt(), input.refundReference(), operator);
         store.cancel(order, "refunded", reason);
+        exceptions.resolveLocked(order, "refunded", reference);
         return merchantView(store.lock(shop, number), true);
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     void expire(String shop, String number) {
         var order = store.lock(shop, number);
-        if ("unpaid".equals(order.status())) store.cancel(order, "expired", null);
+        if ("unpaid".equals(order.status()) && !exceptions.confirmedPayment(number)) store.cancel(order, "expired", null);
     }
 
     Optional<PublicOrderLookupView> guestProgress(Lookup input) {
@@ -488,7 +529,8 @@ class DigitalOrders {
                 delivered && "card_secret".equals(order.kind()) ? order.secret() : null, delivered ? order.note() : null,
                 detail ? order.snapshot().usageGuide() : null, recipient, order.createdAt(), order.markedAt(),
                 order.confirmedAt(), order.deliveredAt(), detail ? order.paymentQrId() : null, debitReported, paymentDeadline(order),
-                order.merchantViewedAt(), order.closedAt(), order.closeKind(), detail ? order.cancelReason() : null);
+                order.merchantViewedAt(), order.closedAt(), order.closeKind(),
+                FulfillmentExceptionQueue.buyerProgress(order.buyerProgressCode()), order.nextReplyAt());
     }
 
     static MerchantView merchantView(DigitalOrderStore.Row order, boolean detail) {
@@ -498,7 +540,8 @@ class DigitalOrders {
                 order.createdAt(), order.markedAt(), order.confirmedAt(), order.deliveredAt(), order.verifiedBy(),
                 detail ? order.verificationNote() : null, order.requestNo(), order.tradeNo(), order.cost(), order.upstreamStatus(),
                 order.upstreamError(), order.resolvedBy(), detail ? order.resolutionNote() : null, order.paymentQrLabel(),
-                order.closedAt(), order.closeKind(), detail ? order.cancelReason() : null, detail ? order.refundPreviousStatus() : null);
+                order.closedAt(), order.closeKind(), detail ? order.cancelReason() : null, detail ? order.refundPreviousStatus() : null,
+                order.exceptionStatus(), order.exceptionKind());
     }
 
     private static void authorize(DigitalOrderStore.Row order, String customer, String token) {
@@ -571,7 +614,7 @@ class DigitalOrders {
                      int quantity, long totalCents, String status, String paymentChannel, String deliveryKind, String qrUrl,
                      String paymentNotice, String contactWechat, String deliverySecret, String deliveryNote, String usageGuide,
                      String maskedRecipient, Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt, String paymentQrId, boolean paymentReviewRequired, Instant paymentExpiresAt,
-                     Instant merchantViewedAt, Instant closedAt, String closeKind, String cancelReason) {}
+                     Instant merchantViewedAt, Instant closedAt, String closeKind, String buyerProgress, Instant nextReplyAt) {}
 
     record MerchantView(String number, String shopId, String productId, String itemName, String variantName,
                         int quantity, long totalCents, String status, String paymentChannel, String buyerPhone, String deliveryMode,
@@ -579,8 +622,9 @@ class DigitalOrders {
                         Instant createdAt, Instant buyerMarkedPaidAt, Instant confirmedPaidAt, Instant deliveredAt,
                         String verifiedBy, String verificationNote, String upstreamRequestNo, String upstreamTradeNo,
                         Long upstreamCostCents, String upstreamStatus, String upstreamError, String resolvedBy, String resolutionNote, String paymentQrLabel,
-                        Instant closedAt, String closeKind, String cancelReason, String refundPreviousStatus) {}
+                        Instant closedAt, String closeKind, String cancelReason, String refundPreviousStatus, String exceptionStatus, String exceptionKind) {}
 
+    private record PlaceShop(String name, boolean enabled) {}
     private record CatalogProduct(String name, int stock, String usageGuide) {}
     private record CatalogVariant(String name, int stock, int price, String mode, String kind, String code, String race,
                                   String sku, String buyerFields) {}

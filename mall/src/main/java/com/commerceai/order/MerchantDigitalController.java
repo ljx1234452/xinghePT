@@ -36,6 +36,7 @@ class MerchantDigitalController {
     private static final int MAX_CARD_BATCH_DELETE_BODY_BYTES = 32_768;
     private final DigitalOrders orders;
     private final DigitalFulfillment fulfillment;
+    private final FulfillmentExceptionQueue exceptions;
     private final DigitalShopSettings settings;
     private final MerchantNotifyService notify;
     private final AiviphaoClient upstream;
@@ -49,9 +50,10 @@ class MerchantDigitalController {
     MerchantDigitalController(DigitalOrders orders, DigitalFulfillment fulfillment, DigitalShopSettings settings,
                               MerchantNotifyService notify, AiviphaoClient upstream, LocalCardInventory cards,
                               FixedPaymentQr qr, PaymentReceipts receipts, MonitorUpstream stock,
-                              PaymentReceiptOcrService receiptOcr, JsonMapper json) {
+                              PaymentReceiptOcrService receiptOcr, JsonMapper json, FulfillmentExceptionQueue exceptions) {
         this.orders = orders;
         this.fulfillment = fulfillment;
+        this.exceptions = exceptions;
         this.settings = settings;
         this.notify = notify;
         this.upstream = upstream;
@@ -72,6 +74,11 @@ class MerchantDigitalController {
     ResponseEntity<Map<String, String>> createPaymentCode(HttpServletRequest request, @RequestBody FixedPaymentQr.Create input) {
         var identity = MerchantIdentity.require(request);
         return noStore(Map.of("id", qr.create(identity.tenantId(), identity.username(), input)));
+    }
+
+    @GetMapping("/api/merchant/payment-qrs/{id}/buyer-payment-check")
+    ResponseEntity<Map<String, Boolean>> checkBuyerPayment(HttpServletRequest request, @PathVariable String id) {
+        return noStore(Map.of("available", qr.verifyBuyerPayment(shop(request), id)));
     }
 
     @GetMapping("/api/merchant/payment-qrs/{id}/image")
@@ -224,6 +231,19 @@ class MerchantDigitalController {
         return noStore(orders.merchantOrders(shop(request)));
     }
 
+    @GetMapping("/api/merchant/digital-orders/exceptions")
+    ResponseEntity<List<DigitalOrders.MerchantView>> exceptionOrders(HttpServletRequest request,
+                                                                    @RequestParam(defaultValue = "0") int page) {
+        return noStore(orders.merchantExceptions(shop(request), page));
+    }
+
+    @PostMapping("/api/merchant/orders/{number}/exception/claim")
+    ResponseEntity<FulfillmentExceptionQueue.Case> claimException(HttpServletRequest request, @PathVariable String number,
+                                                                 @RequestBody FulfillmentExceptionQueue.Claim input) {
+        var identity = requireMerchantTenant(request);
+        return noStore(exceptions.claim(identity.tenantId(), number, identity.username(), input));
+    }
+
     @GetMapping("/api/merchant/digital-orders/{number}")
     ResponseEntity<DigitalOrders.MerchantView> order(HttpServletRequest request, @PathVariable String number) {
         return noStore(orders.merchantOrder(shop(request), number));
@@ -285,7 +305,7 @@ class MerchantDigitalController {
                                                       @RequestParam(required = false) String variantId,
                                                       @RequestParam(required = false) String status) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
-        var identity = requireCardTenant(request);
+        var identity = requireMerchantTenant(request);
         if (request.getParameter("query") != null || request.getParameter("keyword") != null
                 || request.getParameter("q") != null) {
             throw DigitalShopSettings.bad("关键词搜索请使用安全查询接口");
@@ -296,7 +316,7 @@ class MerchantDigitalController {
     @PostMapping("/api/merchant/card-keys/query")
     ResponseEntity<LocalCardInventory.CardPage> queryCards(HttpServletRequest request, HttpServletResponse response) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
-        var identity = requireCardTenant(request);
+        var identity = requireMerchantTenant(request);
         var input = readBoundedJson(request, MAX_CARD_QUERY_BODY_BYTES, LocalCardInventory.QueryRequest.class);
         return noStore(cards.query(identity.tenantId(), input));
     }
@@ -305,7 +325,7 @@ class MerchantDigitalController {
     ResponseEntity<LocalCardInventory.SecretView> cardSecret(HttpServletRequest request, HttpServletResponse response,
                                                              @PathVariable String id) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
-        var identity = requireCardTenant(request);
+        var identity = requireMerchantTenant(request);
         return noStore(cards.secret(identity.tenantId(), identity.username(), id));
     }
 
@@ -320,7 +340,7 @@ class MerchantDigitalController {
     ResponseEntity<Void> deleteCard(HttpServletRequest request, HttpServletResponse response,
                                     @PathVariable String id) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
-        var identity = requireCardTenant(request);
+        var identity = requireMerchantTenant(request);
         cards.delete(identity.tenantId(), id);
         return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
     }
@@ -329,7 +349,7 @@ class MerchantDigitalController {
     ResponseEntity<LocalCardInventory.BatchDeleteResult> batchDeleteCards(HttpServletRequest request,
                                                                           HttpServletResponse response) {
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
-        var identity = requireCardTenant(request);
+        var identity = requireMerchantTenant(request);
         var input = readBoundedJson(request, MAX_CARD_BATCH_DELETE_BODY_BYTES,
                 LocalCardInventory.BatchDeleteRequest.class);
         return noStore(cards.deleteBatch(identity.tenantId(), input == null ? null : input.ids()));
@@ -351,7 +371,7 @@ class MerchantDigitalController {
                 .body(ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "请求格式无效"));
     }
 
-    private static MerchantIdentity requireCardTenant(HttpServletRequest request) {
+    private static MerchantIdentity requireMerchantTenant(HttpServletRequest request) {
         var identity = MerchantIdentity.require(request);
         String expected = request.getHeader("X-Expected-Tenant");
         if (expected == null || expected.isBlank()) {

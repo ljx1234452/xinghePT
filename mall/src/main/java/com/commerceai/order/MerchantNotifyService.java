@@ -32,8 +32,12 @@ class MerchantNotifyService {
     }
 
     Result deliver(String shop, String title, String text, String route, String color) {
+        return deliver(shop, title, text, route, color, false);
+    }
+
+    Result deliver(String shop, String title, String text, String route, String color, boolean backup) {
         try {
-            String webhook = settings.notifyWebhook(shop);
+            String webhook = backup ? settings.backupNotifyWebhook(shop) : settings.notifyWebhook(shop);
             if (webhook == null || webhook.isBlank()) return Result.UNCONFIGURED;
             var uri = DigitalShopSettings.webhookUri(webhook);
             String host = uri.getHost().toLowerCase(java.util.Locale.ROOT);

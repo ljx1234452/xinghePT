@@ -25,13 +25,15 @@ class DigitalFulfillment {
     private final AiviphaoClient upstream;
     private final TransactionTemplate tx;
     private final PaymentReceipts paymentReceipts;
+    private final FulfillmentExceptionQueue exceptions;
 
     DigitalFulfillment(DigitalOrderStore store, JdbcTemplate jdbc, AiviphaoClient upstream, PlatformTransactionManager transactions,
-                       PaymentReceipts paymentReceipts) {
+                       PaymentReceipts paymentReceipts, FulfillmentExceptionQueue exceptions) {
         this.store = store;
         this.jdbc = jdbc;
         this.upstream = upstream;
         this.paymentReceipts = paymentReceipts;
+        this.exceptions = exceptions;
         this.tx = new TransactionTemplate(transactions);
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
@@ -71,6 +73,14 @@ class DigitalFulfillment {
                 if (sameActive(current, request) && !"delivering".equals(current.status())) {
                     if (error.rejected()) fail(current, "rejected", error.getMessage());
                     else defer(current, error.getMessage());
+                }
+            });
+        } catch (RuntimeException error) {
+            tx.executeWithoutResult(ignored -> {
+                var current = store.lock(shop, number);
+                if (sameActive(current, request) && current.tradeNo() == null
+                        && ("fulfilling".equals(current.status()) || "reconcile_required".equals(current.status()))) {
+                    defer(current, "采购请求结果未知，需核对原采购记录");
                 }
             });
         }
@@ -247,14 +257,15 @@ class DigitalFulfillment {
         return tx.execute(ignored -> {
             var order = store.lock(shop, number);
             if (!sameActive(order, order.requestNo()) || "fulfilling".equals(order.status())) throw conflict("该订单当前无法记录核对结论");
-            if (!Set.of("not_charged", "refunded").contains(command.outcome())) throw bad("请选择已核实的采购结果");
+            if (!"not_charged".equals(command.outcome()) && !"refunded".equals(command.outcome())) throw bad("请选择已核实的采购结果");
             String note = DigitalShopSettings.text(command.note(), 2000, "核对依据");
-            if (note.isBlank()) throw bad("请填写上游账单或供货商确认依据");
+            String reference = DigitalShopSettings.text(command.reference(), 80, "上游核对凭证号");
+            if (note.isBlank() || reference.isBlank()) throw bad("请填写上游账单或供货商确认依据与凭证号");
             fail(order, command.outcome(), "店主已核实采购结果");
             jdbc.update("""
                     UPDATE mall_order SET upstream_resolved_by = ?, upstream_resolved_at = CURRENT_TIMESTAMP(6),
                         upstream_resolution_note = ? WHERE number = ?
-                    """, operator, note, number);
+                    """, operator, note + "\n凭证号：" + reference, number);
             return merchantView(store.lock(shop, number), true);
         });
     }
@@ -289,6 +300,7 @@ class DigitalFulfillment {
         jdbc.update("UPDATE local_card_key SET status = 'available', order_number = NULL, reserved_at = NULL WHERE order_number = ? AND status = 'reserved' AND ? <> 'local_pool'",
                 order.number(), mode);
         store.recalculateProduct(order.shop(), order.product());
+        exceptions.resolveLocked(order, "delivered", null);
     }
 
     private void fail(DigitalOrderStore.Row order, String status, String reason) {
@@ -301,6 +313,7 @@ class DigitalFulfillment {
                 """, status, reason, status, order.number());
         if (Set.of("rejected", "not_charged", "refunded").contains(status))
             store.recalculateProduct(order.shop(), order.product());
+        exceptions.detectLocked(order);
     }
 
     private void defer(DigitalOrderStore.Row order, String reason) {
@@ -310,6 +323,7 @@ class DigitalFulfillment {
                     CASE WHEN upstream_attempt_started_at < TIMESTAMPADD(MINUTE, -30, CURRENT_TIMESTAMP(6)) THEN 600 ELSE 75 END,
                     CURRENT_TIMESTAMP(6)) WHERE number = ?
                 """, reason, order.number());
+        if ("fulfilling".equals(order.status())) exceptions.detectLocked(order);
     }
 
     private static boolean sameActive(DigitalOrderStore.Row order, String request) {
@@ -320,7 +334,9 @@ class DigitalFulfillment {
     record Confirm(String mode, String manualSecret, String manualNote, PaymentReceipts.Evidence payment) {
         @Override public String toString() { return "DigitalConfirm[mode=" + mode + "]"; }
     }
-    record Resolve(String outcome, String note) {}
+    record Resolve(String outcome, String note, String reference) {
+        @Override public String toString() { return "UpstreamResolution[outcome=" + outcome + "]"; }
+    }
     record Complete(String verificationNote, String deliveryNote) {}
     private record Card(String id, String secret) {}
 }

@@ -28,7 +28,7 @@ export function buyerOrder(overrides: Partial<BuyerOrder> = {}): BuyerOrder {
     deliveryKind: 'card_secret', qrUrl: null, paymentNotice: null, contactWechat: null, deliverySecret: 'synthetic-secret',
     deliveryNote: null, usageGuide: guideJson, maskedRecipient: null, createdAt, buyerMarkedPaidAt: createdAt,
     confirmedPaidAt: createdAt, deliveredAt: createdAt, paymentQrId: null, paymentReviewRequired: false,
-    paymentExpiresAt: '2026-12-04T02:30:00Z', merchantViewedAt: null, closedAt: null, closeKind: null, cancelReason: null,
+    paymentExpiresAt: '2026-12-04T02:30:00Z', merchantViewedAt: null, closedAt: null, closeKind: null,
     ...overrides,
   }
 }

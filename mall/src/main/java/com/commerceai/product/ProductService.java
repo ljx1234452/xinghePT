@@ -8,6 +8,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.commerceai.order.DigitalOrderStore;
+import com.commerceai.order.FixedPaymentQr;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -46,18 +47,18 @@ public class ProductService {
     private final ProductMapper mapper;
     private final ApplicationEventPublisher events;
     private final DigitalOrderStore stock;
+    private final FixedPaymentQr paymentQr;
 
     @Autowired
-    public ProductService(ProductMapper mapper, ApplicationEventPublisher events, DigitalOrderStore stock) {
+    public ProductService(ProductMapper mapper, ApplicationEventPublisher events, DigitalOrderStore stock, FixedPaymentQr paymentQr) {
         this.mapper = mapper;
         this.events = events;
         this.stock = stock;
+        this.paymentQr = paymentQr;
     }
 
     public ProductService(ProductMapper mapper, ApplicationEventPublisher events) {
-        this.mapper = mapper;
-        this.events = events;
-        this.stock = null;
+        this(mapper, events, null, null);
     }
 
     /**
@@ -79,6 +80,7 @@ public class ProductService {
         if (product.variants() != null) insertVariants(tenantId, product.id(), product.variants());
         if (stock != null && "digital".equals(product.productType()) && product.variants() != null && !product.variants().isEmpty())
             stock.recalculateProduct(tenantId, product.id());
+        if (product.published() && "digital".equals(product.productType())) requireSellableVariant(tenantId, product.id());
         if (product.published()) events.publishEvent(new PublicCatalogChanged(tenantId));
         return product;
     }
@@ -126,6 +128,15 @@ public class ProductService {
             throw badRequest("请先处理未完成订单，再修改商品类型");
         }
         validateDigitalProduct(product, product.variants() == null ? previousVariants : product.variants());
+        if (product.published() && "digital".equals(product.productType()) && product.variants() != null) {
+            var oldPrices = previousVariants.stream().collect(java.util.stream.Collectors.toMap(ProductVariant::id, ProductVariant::priceCents));
+            for (var variant : product.variants()) {
+                var previousPrice = oldPrices.get(variant.id());
+                if (previousPrice != null && previousPrice != variant.priceCents() && !paymentAvailable(tenantId, id, variant)) {
+                    throw badRequest("变价规格缺少匹配新价格的可用收款码");
+                }
+            }
+        }
         preservePendingOrderStock(tenantId, id, product);
         int updated = version == null ? mapper.update(tenantId, product) : mapper.updateIfCurrent(tenantId, product, version);
         if (updated == 0) {
@@ -161,6 +172,8 @@ public class ProductService {
             stock.recalculateProduct(tenantId, id);
 
         var state = mapper.findWriteState(tenantId, id).orElseThrow(ProductService::productNotFound);
+        if (state.published() && "digital".equals(product.productType())
+                && (!current.published() || !"digital".equals(previous.productType()))) requireSellableVariant(tenantId, id);
         if (current.published() || state.published()) events.publishEvent(new PublicCatalogChanged(tenantId));
         return product.withDetails(state.priceCents(), state.stock(), state.published(), state.updatedAt(), variants, state.productNo());
     }
@@ -233,7 +246,15 @@ public class ProductService {
     }
 
     public List<PublicCatalogProduct> listForShop(String tenantId) {
-        return mapper.findPublishedByTenant(tenantId);
+        var products = mapper.findPublishedByTenant(tenantId);
+        if (products.stream().noneMatch(product -> "digital".equals(product.productType()))) return products;
+        var availability = paymentQr.catalogAvailability(tenantId);
+        return products.stream().map(product -> {
+            if (!"digital".equals(product.productType())) return product;
+            var value = availability.get(product.id());
+            return product.withAvailability(value != null && value.paymentAvailable(),
+                    value != null && product.stock() > 0 && value.sellable());
+        }).toList();
     }
 
     /** 前台商城读取已上架商品详情（使用 {@code REPEATABLE_READ} 保证商品主行与款式列表读取自同一快照）。 */
@@ -243,6 +264,13 @@ public class ProductService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "商品暂不可用"));
         return product.withDetails(product.priceCents(), product.stock(), product.published(), product.updatedAt(),
                 mapper.findVariants(tenantId, id), null);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PublicProductDetail publicDetail(String tenantId, String id) {
+        var product = getForShop(tenantId, id);
+        return PublicProductDetail.from(product, variant -> !"digital".equals(product.productType())
+                || paymentAvailable(tenantId, id, variant));
     }
 
     public void setPublished(String tenantId, String id, boolean published) {
@@ -394,7 +422,19 @@ public class ProductService {
         Product product = mapper.findProduct(tenantId, id).orElse(null);
         if (product != null && "digital".equals(product.productType())) {
             validateDigitalVariants(mapper.findVariants(tenantId, id));
+            requireSellableVariant(tenantId, id);
         }
+    }
+
+    private void requireSellableVariant(String tenantId, String id) {
+        if (mapper.findVariants(tenantId, id).stream().noneMatch(variant ->
+                variant.stock() > 0 && paymentAvailable(tenantId, id, variant))) {
+            throw badRequest("数字商品上架至少需要一个有库存且有可用收款码的规格");
+        }
+    }
+
+    private boolean paymentAvailable(String tenantId, String id, ProductVariant variant) {
+        return paymentQr == null || paymentQr.hasAvailablePayment(tenantId, id, variant.id(), variant.priceCents());
     }
 
     private static void validateDigitalProduct(Product product, List<ProductVariant> variants) {

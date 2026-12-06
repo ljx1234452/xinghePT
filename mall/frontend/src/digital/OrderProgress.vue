@@ -47,7 +47,6 @@ const stages = computed(() => {
       {{ refreshFailed ? '刷新暂时失败，正在重试' : '每 5 秒自动更新' }}
       <span v-if="lastRefresh"> · 上次成功刷新 {{ timeFormat.format(lastRefresh) }}</span>
     </p>
-    <p v-if="order.cancelReason" class="progress-reason">{{ order.cancelReason }}</p>
   </section>
 </template>
 
@@ -59,5 +58,4 @@ const stages = computed(() => {
 .progress-list .progress-done, .progress-list [aria-current] { color: #172d56; }
 .progress-list [aria-current] { font-weight: 600; }
 .progress-list time { margin-inline-start: .5rem; font-size: .85rem; color: #5b6473; }
-.progress-reason { overflow-wrap: anywhere; white-space: pre-wrap; }
 </style>

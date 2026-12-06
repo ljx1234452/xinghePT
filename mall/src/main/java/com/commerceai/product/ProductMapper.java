@@ -82,7 +82,7 @@ public interface ProductMapper {
     @Select("""
             SELECT p.id, p.name, p.price_cents, p.stock, p.published, p.image_url, p.description, p.updated_at,
                    COALESCE((SELECT MAX(v.price_cents) FROM product_variant v WHERE v.product_id = p.id), p.price_cents)
-                       AS max_price_cents, p.product_type, p.category_name, p.warranty_tag
+                       AS max_price_cents, p.product_type, p.category_name, p.warranty_tag, TRUE AS payment_available, (p.stock > 0) AS sellable
             FROM product p
             WHERE p.tenant_id = #{tenantId} AND p.published = TRUE
             ORDER BY p.sort_order ASC, p.product_no ASC, p.updated_at DESC, p.id DESC

@@ -77,34 +77,40 @@ class PaymentReceipts {
         add(order, evidence, operator, "confirmed", false);
     }
 
-    void confirmOrderRefund(DigitalOrderStore.Row order, Evidence evidence, long amountCents, LocalDateTime refundTime,
+    String confirmOrderRefund(DigitalOrderStore.Row order, Evidence evidence, long amountCents, LocalDateTime refundTime,
                             String refundReference, String operator) {
+        String reference = DigitalShopSettings.text(refundReference, 80, "渠道退款凭证号");
+        if (reference.isBlank()) throw bad("请填写可在渠道账单核对的退款凭证号");
         var receipts = jdbc.query("""
-                SELECT received_cents, received_at FROM payment_receipt
-                WHERE order_number = ? AND outcome = 'confirmed'
-                """, (row, index) -> new ConfirmedPayment(row.getLong(1), row.getObject(2, LocalDateTime.class)), order.number());
+                SELECT received_cents, received_at, channel, receiving_shop_id FROM payment_receipt
+                WHERE order_number = ? AND outcome = 'confirmed' AND extra_payment = FALSE
+                """, (row, index) -> new ConfirmedPayment(row.getLong(1), row.getObject(2, LocalDateTime.class), row.getString(3), row.getString(4)), order.number());
         if (receipts.size() > 1) throw conflict("订单有多笔已核款记录，请核对后处理退款");
         if (receipts.isEmpty()) {
             if (evidence == null) throw bad("请先补记退款对应的原到账记录");
-            if (evidence.receivedCents() != amountCents) throw bad("退款金额须等于原到账金额");
-            add(order, evidence, operator, "confirmed", false);
-            receipts = List.of(new ConfirmedPayment(evidence.receivedCents(), evidence.receivedAt().truncatedTo(ChronoUnit.SECONDS)));
+            if (evidence.receivedAt() == null) throw bad("请填写原到账时间");
+            receipts = List.of(new ConfirmedPayment(evidence.receivedCents(), evidence.receivedAt().truncatedTo(ChronoUnit.SECONDS),
+                    order.channel(), order.shop()));
         } else if (evidence != null) {
             throw conflict("订单已有到账记录，请按已登记的款项退款");
         }
         var payment = receipts.getFirst();
+        if (!order.channel().equals(payment.channel()) || payment.shop() != null && !order.shop().equals(payment.shop()))
+            throw conflict("原到账记录的渠道或归属与订单不符");
         if (amountCents <= 0 || amountCents != payment.cents()) throw bad("退款金额须等于该笔到账金额");
         var earliest = payment.receivedAt() == null
                 ? LocalDateTime.ofInstant(order.createdAt(), RECEIPT_ZONE).truncatedTo(ChronoUnit.SECONDS) : payment.receivedAt();
         if (refundTime == null || refundTime.isBefore(earliest) || refundTime.isAfter(LocalDateTime.now(RECEIPT_ZONE).plusMinutes(1))) {
             throw bad("请核对渠道账单中的退款成功时间");
         }
+        if (evidence != null) add(order, evidence, operator, "confirmed", false);
         int updated = jdbc.update("""
                 UPDATE payment_receipt SET outcome = 'refunded', refund_reference = ?, refunded_by = ?, refunded_at = ?
-                WHERE order_number = ? AND outcome = 'confirmed'
-                """, DigitalShopSettings.text(refundReference, 80, "退款凭证或内部备注"), operator,
+                WHERE order_number = ? AND outcome = 'confirmed' AND extra_payment = FALSE
+                """, reference, operator,
                 Timestamp.from(refundTime.atZone(RECEIPT_ZONE).toInstant()), order.number());
         if (updated != 1) throw conflict("原到账记录已变更，请刷新订单");
+        return reference;
     }
 
     @Transactional
@@ -160,7 +166,7 @@ class PaymentReceipts {
         }
     }
 
-    private record ConfirmedPayment(long cents, LocalDateTime receivedAt) {}
+    private record ConfirmedPayment(long cents, LocalDateTime receivedAt, String channel, String shop) {}
 
     record Evidence(LocalDateTime receivedAt, long receivedCents, String qrId, String payerLabel, String proofImageUrl) {
         @Override public String toString() { return "PaymentEvidence[receivedAt=" + receivedAt + "]"; }

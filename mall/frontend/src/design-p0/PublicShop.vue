@@ -35,10 +35,14 @@ function productCategory(product: Product) {
   return product.productType === 'digital' ? product.categoryName || 'AI 会员' : '常规商品'
 }
 const categories = computed(() => [...new Set(props.products.map(productCategory))])
+function isSellable(product: Product) {
+  return product.sellable ?? product.stock > 0
+}
+
 // 在前端对本店已上架目录执行实时关键词与“仅看有货”组合过滤，无需每次按键重刷接口
 const visibleProducts = computed(() => props.products.filter(product =>
   (!props.category || productCategory(product) === props.category)
-  && (!props.inStock || product.stock > 0) && product.name.toLocaleLowerCase('zh-CN').includes(searchTerm.value),
+  && (!props.inStock || isSellable(product)) && product.name.toLocaleLowerCase('zh-CN').includes(searchTerm.value),
 ))
 
 watch(() => props.keyword, keyword => {
@@ -65,7 +69,7 @@ const featuredMarkers = computed(() => {
   let assigned = 0
   for (const product of props.products) {
     if (assigned >= icons.length) break
-    if (product.stock <= 0) continue
+    if (!isSellable(product)) continue
     if (!leadingEmojiPattern.test(product.name.trim())) {
       markers.set(product.id, icons[assigned])
       assigned++
@@ -74,8 +78,10 @@ const featuredMarkers = computed(() => {
   return markers
 })
 
-function stockBadge(stock: number) {
+function stockBadge(product: Product) {
+  const { stock } = product
   if (stock <= 0) return { label: '暂时缺货', tone: 'badge-stock-out' }
+  if (!isSellable(product)) return { label: '暂不可售', tone: 'badge-stock-out' }
   if (stock <= 5) return { label: '库存 即将售罄', tone: 'badge-stock-low' }
   if (stock <= 30) return { label: '库存 充足', tone: 'badge-stock-ok' }
   return { label: '库存 非常多', tone: 'badge-stock-abundant' }
@@ -172,8 +178,8 @@ async function clearFilters() {
               </span>
               <span class="product-badges">
                 <strong class="badge badge-price">{{ priceRangeLabel(product) }}</strong>
-                <span class="badge" :class="stockBadge(product.stock).tone">
-                  {{ stockBadge(product.stock).label }}
+                <span class="badge" :class="stockBadge(product).tone">
+                  {{ stockBadge(product).label }}
                 </span>
                 <span v-if="product.stock <= 0" class="badge badge-restock">补货中</span>
                 <span v-if="fulfillmentKindBadge(product)" class="badge badge-kind">{{ fulfillmentKindBadge(product) }}</span>

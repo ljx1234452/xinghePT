@@ -43,6 +43,7 @@ const deliveryEtaLabel = computed(() => {
 const lookupHref = computed(() => orderHref(undefined, props.shop))
 const channels = computed(() => {
   const result: PaymentChannel[] = []
+  if (props.variant?.sellable === false) return result
   if (payment.value?.wechatEnabled) result.push('wechat_qr')
   if (payment.value?.alipayEnabled) result.push('alipay_qr')
   return result
@@ -137,7 +138,7 @@ watch(() => [props.shop, props.productId] as const, (_scope, _previous, onCleanu
   void probeSession()
 }, { immediate: true })
 
-watch(() => [props.shop, props.productId, props.variant?.id] as const, async ([shop, product, variant], _previous, onCleanup) => {
+watch(() => [props.shop, props.productId, props.variant?.id, props.variant?.sellable] as const, async ([shop, product, variant, sellable], _previous, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   cancelConfirmation()
@@ -146,7 +147,7 @@ watch(() => [props.shop, props.productId, props.variant?.id] as const, async ([s
   error.value = ''
   try {
     payment.value = undefined
-    if (!variant) return
+    if (!variant || sellable === false) return
     const info = await paymentInfo(shop, product, variant, controller.signal)
     if (controller.signal.aborted) return
     payment.value = info
@@ -250,7 +251,8 @@ async function createOrder(selectedChannel: PaymentChannel, explicitGuest = fals
     </aside>
     <p v-if="loading" role="status">正在读取付款方式…</p>
     <p v-if="error" class="digital-error" role="alert">{{ error }}</p>
-    <p v-if="!loading && !channels.length && !error">当前暂无可用的付款方式。</p>
+    <p v-if="variant?.sellable === false && variant.stock > 0">该规格暂不可售。</p>
+    <p v-else-if="!loading && !channels.length && !error">当前暂无可用的付款方式。</p>
     <form ref="purchaseForm" v-if="channels.length" class="digital-purchase-form" :aria-busy="busy" @submit.prevent="submit">
       <fieldset :disabled="busy || maximum < 1">
         <label>手机号

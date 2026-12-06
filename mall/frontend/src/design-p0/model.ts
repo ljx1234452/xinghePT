@@ -12,6 +12,8 @@ export interface ProductVariant {
   name: string
   priceCents: number
   stock: number
+  paymentAvailable?: boolean
+  sellable?: boolean
   imageUrl: string
   warrantyTag?: string
   badgeText?: string
@@ -44,6 +46,8 @@ export interface Product extends ProductInput {
   productNo?: number
   updatedAt: string
   revision: number | string
+  paymentAvailable?: boolean
+  sellable?: boolean
   maxPriceCents?: number
   variantCount?: number
   outOfStockVariantCount?: number

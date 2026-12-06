@@ -59,10 +59,13 @@ const variants = computed(() => (product.variants ?? []).map(variant => ({
   key: variant.id ?? variant.name,
 })))
 const activeVariant = computed(() => variants.value.find(variant => variant.key === selectedVariant.value)
-  ?? variants.value.find(variant => variant.stock > 0)
+  ?? variants.value.find(variant => variant.sellable ?? variant.stock > 0)
   ?? variants.value[0])
 const activePrice = computed(() => activeVariant.value?.priceCents ?? product.priceCents)
 const activeStock = computed(() => activeVariant.value?.stock ?? product.stock)
+const activeSellable = computed(() => activeVariant.value
+  ? activeVariant.value.sellable ?? activeStock.value > 0
+  : product.sellable ?? activeStock.value > 0)
 const canBuy = computed(() => Number.isSafeInteger(quantity.value) && quantity.value > 0 && quantity.value <= activeStock.value)
 const purchaseHref = computed(() => {
   if (!purchaseShop || !canBuy.value || isDigital.value) return undefined
@@ -84,6 +87,7 @@ const imageAlt = computed(() => [
 ].filter(Boolean).join(' '))
 const stockLabel = computed(() => {
   if (activeStock.value <= 0) return '暂时缺货 · 12小时内补货'
+  if (!merchant && !activeSellable.value) return '暂不可售'
   if (merchant) return `有货 · 库存 ${activeStock.value.toLocaleString('zh-CN')} 件`
   if (activeStock.value <= 5) return '库存 即将售罄'
   if (activeStock.value <= 30) return '库存 充足'
@@ -219,7 +223,7 @@ async function copyLink() {
             >{{ product.name }}</component>
             <div class="detail-pricing" aria-live="polite" aria-atomic="true">
               <p class="detail-price">{{ formatPrice(activePrice) }}</p>
-              <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock <= 0 }">{{ stockLabel }}</p>
+              <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock <= 0 || (!merchant && !activeSellable) }">{{ stockLabel }}</p>
             </div>
             <div v-if="isDigital" class="detail-trust-pills">
               <span v-if="digitalDeliveryKindLabel" class="detail-pill detail-pill-kind">{{ digitalDeliveryKindLabel }}</span>
@@ -246,7 +250,7 @@ async function copyLink() {
                 <span class="detail-variant-name">{{ variant.name }}</span>
                 <span class="detail-variant-price">{{ formatPrice(variant.priceCents) }}</span>
                 <span v-if="variant.badgeText" class="digital-warranty">{{ variant.badgeText }}</span>
-                <span v-if="variant.stock <= 0" class="detail-variant-stock">缺货</span>
+                <span v-if="variant.stock <= 0 || (!merchant && variant.sellable === false)" class="detail-variant-stock">{{ variant.stock <= 0 ? '缺货' : '暂不可售' }}</span>
               </label>
             </div>
           </fieldset>
@@ -287,8 +291,8 @@ async function copyLink() {
         </div>
         <div v-if="!merchant && isDigital && purchaseShop" v-show="purchaseAboveViewport" class="detail-actions digital-buybar">
           <span class="digital-buybar-price">{{ formatPrice(activePrice) }}</span>
-          <button type="button" class="button primary" :disabled="!activeStock"
-            @click="digitalPurchase?.scrollIntoView({ block: 'start' })">{{ activeStock ? '立即购买' : '暂时缺货' }}</button>
+          <button type="button" class="button primary" :disabled="!activeSellable"
+            @click="digitalPurchase?.scrollIntoView({ block: 'start' })">{{ activeSellable ? '立即购买' : activeStock > 0 ? '暂不可售' : '暂时缺货' }}</button>
         </div>
         <div v-if="!merchant && !isDigital" class="detail-actions">
           <label v-if="purchaseShop && activeStock" class="detail-quantity">数量

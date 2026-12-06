@@ -60,8 +60,8 @@ function finish() {
     </fieldset>
     <label>退款成功时间（北京时间） <input v-model="refundedAt" type="datetime-local" step="1" required /></label>
     <label>实际退款金额（元） <input v-model="refundAmount" type="number" min="0.01" step="0.01" required /></label>
-    <label>退款凭证号或内部备注（选填） <input v-model.trim="refundReference" maxlength="80" /></label>
-    <label>给买家的关单说明 <textarea v-model.trim="reason" maxlength="500" rows="3" required /></label>
+    <label>渠道退款凭证号 <input v-model.trim="refundReference" maxlength="80" required /></label>
+    <label>关单备注（仅商家可见） <textarea v-model.trim="reason" maxlength="500" rows="3" required /></label>
     <label class="refund-attestation"><input v-model="refunded" type="checkbox" required /> 已核实原付款渠道显示退款成功</label>
     <div class="digital-actions">
       <button class="button primary" type="submit" :disabled="busy || proofPending">登记退款并关闭订单</button>

@@ -53,6 +53,7 @@ async function save() {
   error.value = feedback.value = ''
   try {
     Object.assign(form, await merchant<Settings>(props.session, 'payment-settings', 'PUT', form))
+    form.backupNotifyWebhookUrl = undefined
     feedback.value = '收款与通知设置已保存'
   } catch (cause) { error.value = message(cause) }
   finally { busy.value = false }
@@ -88,6 +89,9 @@ onMounted(load)
       <label>付款提示 <textarea v-model="form.paymentNotice" rows="3" maxlength="500" /></label>
       <label>客服微信 <input v-model="form.contactWechat" maxlength="64" /></label>
       <label>通知 Webhook <input v-model="form.notifyWebhookUrl" type="url" maxlength="500" autocomplete="off" /></label>
+      <label>备班通知 Webhook
+        <input v-model="form.backupNotifyWebhookUrl" type="password" maxlength="500" autocomplete="new-password" :placeholder="form.backupNotifyConfigured ? '已配置 · 填写以替换' : '填写备班通知地址'" />
+      </label>
       <label>上游余额告警阈值（分） <input v-model.number="form.lowBalanceThresholdCents" type="number" min="0" required /></label>
       <div class="digital-actions">
         <button type="submit" class="button primary" :disabled="busy">保存设置</button>

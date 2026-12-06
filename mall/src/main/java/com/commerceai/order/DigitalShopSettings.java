@@ -1,6 +1,9 @@
 package com.commerceai.order;
 
 import java.net.URI;
+import com.commerceai.product.PublicCatalogChanged;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.annotation.Transactional;
 import java.util.Base64;
 import java.util.Set;
 import org.springframework.http.HttpStatus;
@@ -14,8 +17,11 @@ class DigitalShopSettings {
     static final Set<String> WEBHOOKS = Set.of("sctapi.ftqq.com", "qyapi.weixin.qq.com", "oapi.dingtalk.com", "open.feishu.cn");
     private final JdbcTemplate jdbc;
 
-    DigitalShopSettings(JdbcTemplate jdbc) {
+    private final ApplicationEventPublisher events;
+
+    DigitalShopSettings(JdbcTemplate jdbc, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
+        this.events = events;
     }
 
     String notifyWebhook(String shop) {
@@ -23,15 +29,21 @@ class DigitalShopSettings {
         return urls.isEmpty() ? null : urls.getFirst();
     }
 
-    Settings get(String shop) {
-        return jdbc.query("""
-                SELECT wechat_qr_url, alipay_qr_url, payment_notice, contact_wechat, notify_webhook_url, low_balance_threshold_cents
-                FROM shop_payment_settings WHERE shop_id = ?
-                """, (row, index) -> new Settings(row.getString(1), row.getString(2), row.getString(3),
-                        row.getString(4), row.getString(5), row.getLong(6)), shop)
-                .stream().findFirst().orElseGet(() -> new Settings(null, null, DEFAULT_NOTICE, "", null, 10000L));
+    String backupNotifyWebhook(String shop) {
+        return jdbc.queryForList("SELECT backup_notify_webhook_url FROM shop_payment_settings WHERE shop_id = ?", String.class, shop)
+                .stream().filter(java.util.Objects::nonNull).findFirst().orElse(null);
     }
 
+    Settings get(String shop) {
+        return jdbc.query("""
+                SELECT wechat_qr_url, alipay_qr_url, payment_notice, contact_wechat, notify_webhook_url, low_balance_threshold_cents, backup_notify_webhook_url
+                FROM shop_payment_settings WHERE shop_id = ?
+                """, (row, index) -> new Settings(row.getString(1), row.getString(2), row.getString(3),
+                        row.getString(4), row.getString(5), row.getLong(6), row.getString(7)), shop)
+                .stream().findFirst().orElseGet(() -> new Settings(null, null, DEFAULT_NOTICE, "", null, 10000L, null));
+    }
+
+    @Transactional
     Settings update(String shop, Settings request) {
         String wechat = image(request.wechatQrUrl());
         String alipay = image(request.alipayQrUrl());
@@ -40,16 +52,21 @@ class DigitalShopSettings {
         String contact = text(request.contactWechat(), 64, "客服微信");
         String webhook = text(request.notifyWebhookUrl(), 500, "通知地址");
         if (!webhook.isBlank()) webhookUri(webhook);
+        String backup = request.backupNotifyWebhookUrl() == null ? get(shop).backupNotifyWebhookUrl()
+                : text(request.backupNotifyWebhookUrl(), 500, "备班通知地址");
+        if (backup != null && !backup.isBlank()) webhookUri(backup);
         long threshold = request.lowBalanceThresholdCents() == null ? 10000L : request.lowBalanceThresholdCents();
         if (threshold < 0) throw bad("余额告警阈值不能为负数");
+        jdbc.queryForList("SELECT id FROM platform_shop WHERE id = ? FOR UPDATE", String.class, shop);
         jdbc.update("""
                 INSERT INTO shop_payment_settings (shop_id, wechat_qr_url, alipay_qr_url, payment_notice, contact_wechat,
-                    notify_webhook_url, low_balance_threshold_cents) VALUES (?, ?, ?, ?, ?, ?, ?) AS incoming
+                    notify_webhook_url, low_balance_threshold_cents, backup_notify_webhook_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?) AS incoming
                 ON DUPLICATE KEY UPDATE wechat_qr_url = incoming.wechat_qr_url, alipay_qr_url = incoming.alipay_qr_url,
                     payment_notice = incoming.payment_notice, contact_wechat = incoming.contact_wechat,
                     notify_webhook_url = incoming.notify_webhook_url, low_balance_threshold_cents = incoming.low_balance_threshold_cents,
-                    updated_at = CURRENT_TIMESTAMP(6)
-                """, shop, wechat, alipay, notice, contact, webhook.isBlank() ? null : webhook, threshold);
+                    backup_notify_webhook_url = incoming.backup_notify_webhook_url, updated_at = CURRENT_TIMESTAMP(6)
+                """, shop, wechat, alipay, notice, contact, webhook.isBlank() ? null : webhook, threshold, backup == null || backup.isBlank() ? null : backup);
+        events.publishEvent(new PublicCatalogChanged(shop));
         return get(shop);
     }
 
@@ -70,7 +87,7 @@ class DigitalShopSettings {
         throw bad("请选择微信或支付宝扫码收款");
     }
 
-    private static String image(String value) {
+    static String image(String value) {
         if (value == null || value.isBlank()) return null;
         String trimmed = value.strip();
         if (trimmed.length() > 1_400_000) throw bad("收款码图片最多 1 MB");
@@ -104,7 +121,15 @@ class DigitalShopSettings {
     }
 
     record Settings(String wechatQrUrl, String alipayQrUrl, String paymentNotice, String contactWechat,
-                    String notifyWebhookUrl, Long lowBalanceThresholdCents) {
+                    String notifyWebhookUrl, Long lowBalanceThresholdCents,
+                    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
+                    String backupNotifyWebhookUrl) {
+        @com.fasterxml.jackson.annotation.JsonProperty(value = "backupNotifyConfigured",
+                access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        boolean backupNotifyConfigured() { return backupNotifyWebhookUrl != null && !backupNotifyWebhookUrl.isBlank(); }
+
+        @Override public String toString() { return "PaymentSettings[redacted]"; }
+
         String qr(String channel) { return "wechat_qr".equals(channel) ? wechatQrUrl : alipayQrUrl; }
 
     }

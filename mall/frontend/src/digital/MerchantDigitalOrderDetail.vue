@@ -4,7 +4,7 @@ import { formatPrice } from '../format-price'
 import ReceiptImageInput from './ReceiptImageInput.vue'
 import MerchantRefundOrder from './MerchantRefundOrder.vue'
 import type { MerchantSession } from '../product-api'
-import { channelNames, merchant, message, modeNames, paymentIssueNames, statusLabels, type DeliveryMode, type MerchantOrder, type PaymentReceipt, type PaymentReview, type ReceiptCandidate } from './api'
+import { buyerProgressOptions, type BuyerProgressCode, channelNames, merchant, message, modeNames, paymentIssueNames, statusLabels, type DeliveryMode, type MerchantOrder, type PaymentReceipt, type PaymentReview, type ReceiptCandidate } from './api'
 
 const props = defineProps<{ session: MerchantSession; number: string; upstreamEnabled: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
@@ -15,6 +15,10 @@ const mode = shallowRef<DeliveryMode>('manual')
 const secret = shallowRef('')
 const deliveryNote = shallowRef('')
 const evidence = shallowRef('')
+const upstreamReference = shallowRef('')
+const claimDialog = shallowRef<HTMLDialogElement>()
+const buyerProgressCode = shallowRef<BuyerProgressCode>('checking')
+const nextReplyAt = shallowRef('')
 const outcome = shallowRef<'not_charged' | 'refunded'>('not_charged')
 const verification = shallowRef('')
 const payment = shallowRef<PaymentReview>()
@@ -114,6 +118,28 @@ function receiptLabel(receipt: PaymentReceipt) {
   return [when, formatPrice(receipt.receivedCents), receipt.payerLabel].filter(Boolean).join(' · ')
 }
 
+async function claim() {
+  if (busy.value) return
+  const due = new Date(nextReplyAt.value)
+  if (!Number.isFinite(due.getTime()) || due <= new Date()) {
+    error.value = '下次答复时间须晚于当前时间'
+    claimDialog.value?.close()
+    return
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    await merchant(props.session, 'orders/' + encodeURIComponent(props.number) + '/exception/claim',
+      'POST', { buyerProgressCode: buyerProgressCode.value, nextReplyAt: due.toISOString() })
+    claimDialog.value?.close()
+    await load()
+    emit('changed')
+  } catch (cause) {
+    claimDialog.value?.close()
+    error.value = message(cause)
+  } finally { busy.value = false }
+}
+
 async function paymentUpdate(endpoint: 'late-payment' | 'late-refund') {
   if (busy.value || (endpoint === 'late-payment' && proofPending.value)) return
   busy.value = true
@@ -143,6 +169,7 @@ async function action(name: string, payload?: unknown, digitalPath = false) {
     secret.value = ''
     deliveryNote.value = ''
     evidence.value = ''
+    upstreamReference.value = ''
     verification.value = ''
     if (name === 'confirm-and-deliver') {
       receivedAt.value = received.value = payerLabel.value = ''
@@ -192,6 +219,12 @@ onMounted(load)
         <dt>订单号</dt><dd>{{ order.number }}</dd>
         <dt>商品</dt><dd>{{ order.itemName }} · {{ order.variantName }} × {{ order.quantity }}</dd>
         <dt>状态</dt><dd>{{ order.status === 'delivered' && recharge ? '已充值' : statusLabels[order.status] }}</dd>
+        <template v-if="order.exceptionStatus === 'open' || order.exceptionStatus === 'claimed'">
+          <dt>异常处置</dt><dd>{{ order.exceptionStatus === 'open' ? '待认领' : '已认领' }}
+            <button v-if="order.exceptionStatus === 'open'" type="button" class="button secondary" :disabled="busy"
+              @click="claimDialog?.showModal()">认领异常</button>
+          </dd>
+        </template>
         <template v-if="order.cancelReason"><dt>关单说明</dt><dd>{{ order.cancelReason }}</dd></template>
         <dt>买家</dt><dd>{{ order.buyerPhone }}</dd>
         <dt>收款</dt><dd>{{ channelNames[order.paymentChannel] }} {{ formatPrice(order.totalCents) }}</dd>
@@ -272,7 +305,8 @@ onMounted(load)
       </div>
       <details v-if="canResolve" class="digital-operation">
         <summary>记录已核实的采购结论</summary>
-        <form class="digital-fields" @submit.prevent="action('resolve-upstream', { outcome, note: evidence })">
+        <form class="digital-fields" @submit.prevent="action('resolve-upstream', { outcome, note: evidence, reference: upstreamReference })">
+          <label>上游账单或供货商凭证号 <input v-model.trim="upstreamReference" maxlength="80" required /></label>
           <label>结论 <select v-model="outcome"><option value="not_charged">已核实未扣款</option><option value="refunded">已核实退款</option></select></label>
           <label>核对依据 <textarea v-model="evidence" rows="3" required maxlength="2000" /></label>
           <button type="submit" class="button secondary" :disabled="busy">保存核对结论</button>
@@ -316,4 +350,19 @@ onMounted(load)
       </form>
     </template>
   </section>
+  <dialog ref="claimDialog">
+    <form class="digital-fields" @submit.prevent="claim">
+      <h2>认领已付款待交付异常</h2>
+      <label>买家可见进度
+        <select v-model="buyerProgressCode" required>
+          <option v-for="(label, code) in buyerProgressOptions" :key="code" :value="code">{{ label }}</option>
+        </select>
+      </label>
+      <label>下次答复时间（本机时区） <input v-model="nextReplyAt" type="datetime-local" required /></label>
+      <div class="digital-actions">
+        <button type="button" class="button secondary" :disabled="busy" @click="claimDialog?.close()">取消</button>
+        <button type="submit" class="button primary" :disabled="busy">认领</button>
+      </div>
+    </form>
+  </dialog>
 </template>

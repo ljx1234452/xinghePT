@@ -21,7 +21,8 @@ interface Overview {
       balanceCents: number | null; balanceCheckedAt: string | null } | null
   }
   orders: { paidPendingConfirm: number; reconcileRequired: number; manualRecharge: number;
-    refundPending: number; latePendingRefund: number }
+    refundPending: number; latePendingRefund: number; fulfillmentExceptions: number;
+    oldestUnclaimedSeconds: number; exceptionNotificationsFailed: number }
   alerts: { key: string; severity: 'critical' | 'warning'; title: string; detail: string;
     route: string; status: 'active' | 'resolved'; updatedAt: string }[]
   notifications: { id: number; title: string; status: DeliveryStatus; attempts: number; createdAt: string }[]
@@ -38,6 +39,8 @@ const resolvedAlerts = computed(() => overview.value?.alerts.filter(item => item
 const orders = computed(() => {
   const pending = overview.value?.orders
   return pending ? [
+    { label: '已付款待交付异常', count: pending.fulfillmentExceptions },
+    { label: '异常通知发送失败', count: pending.exceptionNotificationsFailed },
     { label: '待核款', count: pending.paidPendingConfirm },
     { label: '上游待核对', count: pending.reconcileRequired },
     { label: '直充待核验', count: pending.manualRecharge },
@@ -128,6 +131,7 @@ onUnmounted(() => {
             <dd>{{ item.count }}</dd>
           </div>
         </dl>
+        <p>最老未认领 {{ Math.floor(overview.orders.oldestUnclaimedSeconds / 60) }} 分钟</p>
         <a class="monitor-link" href="#digital/orders">打开数字订单</a>
       </article>
     </div>

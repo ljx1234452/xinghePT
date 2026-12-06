@@ -66,7 +66,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
                 + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true",
         "spring.datasource.username=xinghe_test",
         "spring.datasource.password=${XINGHE_TEST_DB_PASSWORD}",
-        "xinghe.monitor.scheduled-enabled=false", "xinghe.monitor.webhook-enabled=false"
+        "xinghe.monitor.scheduled-enabled=false", "xinghe.fulfillment-exceptions.scheduled-enabled=false", "xinghe.monitor.webhook-enabled=false"
 })
 @AutoConfigureMockMvc
 @RecordApplicationEvents
@@ -91,6 +91,9 @@ class DigitalOrderMySqlTest {
     @Autowired private ApplicationEvents events;
     @Autowired private ShopMonitor monitor;
     @Autowired private MonitorNotifications notifications;
+    @Autowired private FulfillmentExceptionQueue exceptionQueue;
+    @Autowired private DigitalShopSettings shopSettings;
+    @Autowired private org.springframework.context.ApplicationEventPublisher publisher;
     @Autowired private tools.jackson.databind.json.JsonMapper json;
     @MockitoBean private AiviphaoClient upstream;
     @MockitoSpyBean private FixedPaymentQr fixedQrSpy;
@@ -108,6 +111,343 @@ class DigitalOrderMySqlTest {
                                 {"wechatQrUrl":"/images/test-qr.png","paymentNotice":"test notice","contactWechat":"test-shop"}
                                 """))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    void a007ScansOldAndReceiptOnlyPaymentsAndSweepsAlreadyDeliveredCases() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String oldPaid = number(place(order(product, "{}")));
+        String receiptOnly = number(place(order(product, "{}")));
+        String reported = number(place(order(product, "{}")));
+        String alreadyDelivered = number(place(order(product, "{}")));
+        marked(reported);
+        refundAction(reported, "start-refund", "{}", "a").andExpect(status().isOk());
+        jdbc.update("UPDATE mall_order SET refund_started_at = TIMESTAMPADD(MINUTE, -31, CURRENT_TIMESTAMP(6)) WHERE number = ?", reported);
+        jdbc.update("UPDATE mall_order SET status = 'fulfill_failed', confirmed_paid_at = CURRENT_TIMESTAMP(6) WHERE number = ?", oldPaid);
+        jdbc.update("UPDATE mall_order SET status = 'paid_pending_confirm' WHERE number = ?", receiptOnly);
+        jdbc.update("""
+                INSERT INTO payment_receipt (channel, transaction_no, order_number, received_cents, recorded_by, outcome)
+                VALUES ('wechat_qr', 'receipt-only-test', ?, 2990, 'merchant-a', 'confirmed')
+                """, receiptOnly);
+        jdbc.update("UPDATE mall_order SET status = 'delivered', confirmed_paid_at = CURRENT_TIMESTAMP(6) WHERE number = ?", alreadyDelivered);
+
+        exceptionQueue.scan("a");
+        assertThat(exceptionQueue.find("a", oldPaid).status()).isEqualTo("open");
+        assertThat(exceptionQueue.find("a", receiptOnly).status()).isEqualTo("open");
+        assertThat(exceptionQueue.find("a", reported)).isNull();
+        assertThat(exceptionQueue.find("a", alreadyDelivered)).isNull();
+        jdbc.update("UPDATE mall_order SET status = 'delivered' WHERE number = ?", oldPaid);
+        exceptionQueue.scan("a");
+        assertThat(exceptionQueue.find("a", oldPaid).status()).isEqualTo("resolved");
+        assertThat(notificationsFor(oldPaid)).isEqualTo(1);
+    }
+
+    @Test
+    void a007ClaimAndEscalationAreTenantScopedAndIdempotentForPausedShops() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String first = number(place(order(product, "{}")));
+        String second = number(place(order(product, "{}")));
+        jdbc.update("UPDATE mall_order SET status = 'fulfill_failed' WHERE number IN (?, ?)", first, second);
+        exceptionQueue.scan("a");
+        var deadline = Instant.now().plusSeconds(3600);
+        String claim = json.writeValueAsString(new FulfillmentExceptionQueue.Claim("checking", deadline));
+        String endpoint = "/api/merchant/orders/{number}/exception/claim";
+        mvc.perform(post(endpoint, first).with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content(claim))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(endpoint, first).with(merchant("b")).with(csrf().asHeader())
+                        .header("X-Expected-Tenant", "b").contentType(MediaType.APPLICATION_JSON).content(claim))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(endpoint, first).with(merchant("a")).with(csrf().asHeader())
+                        .header("X-Expected-Tenant", "a").contentType(MediaType.APPLICATION_JSON).content(claim))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"));
+        assertThat(exceptionQueue.claim("a", first, "merchant-a", null).status()).isEqualTo("claimed");
+        assertThatThrownBy(() -> exceptionQueue.claim("a", first, "other-merchant",
+                new FulfillmentExceptionQueue.Claim("checking", deadline))).hasMessageContaining("409");
+        var response = lookup(first, TEST_PHONE, null, guestAddress)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.buyerProgress").value("商家正在核实订单"))
+                .andExpect(jsonPath("$.nextReplyAt").isString()).andReturn().getResponse().getContentAsString();
+        assertThat(response).doesNotContain("merchant-a", "checking", "claimedBy", "eventKey");
+        jdbc.update("UPDATE platform_shop SET enabled = FALSE WHERE id = 'a'");
+        jdbc.update("UPDATE fulfillment_exception_case SET escalation_due_at = CURRENT_TIMESTAMP(6) WHERE order_number IN (?, ?)", first, second);
+        exceptionQueue.scan(null);
+        exceptionQueue.scan(null);
+        assertThat(notificationsFor(first)).isEqualTo(1);
+        assertThat(notificationsFor(second)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT escalation_level FROM fulfillment_exception_case WHERE order_number = ?",
+                Integer.class, second)).isEqualTo(1);
+        when(notify.deliver("a", "已付款待交付异常尚未认领", "请在商家后台查看并处理订单 " + second,
+                "digital/orders/" + second, "red", true)).thenReturn(MerchantNotifyService.Result.SENT);
+        jdbc.update("""
+                UPDATE monitor_notification SET status = 'sent'
+                WHERE event_key IS NOT NULL AND event_key <> ?
+                """, "fulfillment:escalation:" + second);
+        notifications.sendDue();
+        assertThat(jdbc.queryForObject("SELECT status FROM monitor_notification WHERE event_key = ?", String.class,
+                "fulfillment:escalation:" + second)).isEqualTo("sent");
+        verify(upstream, times(0)).trade(any());
+    }
+
+    @Test
+    void a007LostTradeResponseFreezesUntilEvidenceAndOnlyBuyerRefundCloses() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String number = number(place(order(product, "{}")));
+        marked(number);
+        when(upstream.trade(any())).thenThrow(new IllegalStateException("lost response after upstream charge"));
+        merchantAction(number, "confirm-and-deliver", "{\"mode\":\"upstream_api\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("reconcile_required"));
+        String original = jdbc.queryForObject("SELECT upstream_request_no FROM mall_order WHERE number = ?", String.class, number);
+        when(upstream.queryByRequest(original)).thenReturn(new AiviphaoClient.Lookup(false, null, -1, -1, null, null, null));
+        merchantAction(number, "reconcile-upstream", "{}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("reconcile_required"));
+        merchantAction(number, "confirm-and-deliver", "{\"mode\":\"upstream_api\"}").andExpect(status().isConflict());
+        merchantAction(number, "resolve-upstream", "{\"outcome\":\"refunded\",\"note\":\"Supplier refunded\"}")
+                .andExpect(status().isBadRequest());
+        merchantAction(number, "resolve-upstream", "{\"outcome\":\"refunded\",\"note\":\"Supplier refunded\",\"reference\":\"UPSTREAM-TEST\"}")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("fulfill_failed"));
+        assertThat(exceptionQueue.find("a", number).status()).isEqualTo("open");
+        assertThat(notificationsFor(number)).isEqualTo(1);
+        refundAction(number, "start-refund", "{}", "a").andExpect(status().isOk());
+        refundAction(number, "start-refund", "{}", "a").andExpect(status().isConflict());
+        var now = LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
+        String proof = """
+                {"reason":"已退回原付款渠道","refunded":true,"refundCents":2990,"refundedAt":"%s",
+                 "refundReference":"BUYER-REFUND-TEST","payment":{"receivedAt":"%s","receivedCents":2990}}
+                """.formatted(now, now);
+        refundAction(number, "refund-and-cancel", proof.replace("BUYER-REFUND-TEST", ""), "a").andExpect(status().isBadRequest());
+        assertThat(exceptionQueue.find("a", number).status()).isEqualTo("open");
+        refundAction(number, "refund-and-cancel", proof, "a").andExpect(status().isOk());
+        assertThat(exceptionQueue.find("a", number).status()).isEqualTo("resolved");
+        verify(upstream, times(1)).trade(any());
+    }
+
+    @Test
+    void a007ZeroPaymentCodesBlocksNewOrderBeforeProbeButPreservesExistingBuyers() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String code = createFixedQr("现有测试码", 2990);
+        verifyQr(code);
+        String replayBody = order(product, "{}");
+        String guest = number(place(replayBody));
+        String paid = number(place(order(product, "{}")));
+        marked(paid);
+        String buyer = "buyer-" + UUID.randomUUID().toString().substring(0, 12);
+        accounts.register(buyer, "测试买家", "local-fixture-password");
+        var buyerSession = user(accounts.loadUserByUsername(buyer));
+        String authenticated = number(mvc.perform(post("/api/customer/digital-orders").with(buyerSession).with(csrf().asHeader())
+                .contentType(MediaType.APPLICATION_JSON).content(order(product, "{}"))));
+        paymentQr.deactivate("a", code, false, "merchant-a");
+        jdbc.update("UPDATE product SET stock = 3419 WHERE id = ?", product.id());
+        jdbc.update("UPDATE product_variant SET stock = 3419 WHERE product_id = ?", product.id());
+        long before = jdbc.queryForObject("SELECT COUNT(*) FROM mall_order WHERE shop_id = 'a'", Long.class);
+        org.mockito.Mockito.clearInvocations(upstream);
+        place(order(product, "{}")).andExpect(status().isConflict());
+        verify(upstream, times(0)).inventoryForOrder(any(), any(), any(), any());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order WHERE shop_id = 'a'", Long.class)).isEqualTo(before);
+        mvc.perform(get("/api/shops/a/products/{id}", product.id())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.stock").value(3419)).andExpect(jsonPath("$.sellable").value(false))
+                .andExpect(jsonPath("$.variants[0].paymentAvailable").value(false));
+        place(replayBody).andExpect(jsonPath("$.number").value(guest)).andExpect(jsonPath("$.qrUrl").value(codeImage()));
+        mvc.perform(get(PUBLIC + "/{number}", guest).with(guestIp()).header(TOKEN_HEADER, TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.qrUrl").value(codeImage()));
+        lookup(guest, TEST_PHONE, "a", guestAddress).andExpect(status().isOk());
+        mvc.perform(get("/api/customer/digital-orders").with(buyerSession)).andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].number").value(authenticated));
+        merchantAction(paid, "confirm-and-deliver", """
+                {"mode":"manual","manualSecret":"test-card","payment":{"receivedAt":"%s","receivedCents":2990,"qrId":"%s"}}
+                """.formatted(LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0), code))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("delivered"));
+    }
+
+    @Test
+    void a007PaymentAvailabilityUsesColdImageAndRestoresAfterMatchingNewPrice() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String code = createFixedQr("原价", 2990);
+        verifyQr(code);
+        var coldFirst = new FixedPaymentQr(jdbc, publisher, shopSettings);
+        var coldSecond = new FixedPaymentQr(jdbc, publisher, shopSettings);
+        String variant = product.variants().getFirst().id();
+        assertThat(coldFirst.pick("a", "wechat_qr", product.id(), variant, 2990, null, true)).isNull();
+        assertThat(coldFirst.verifyBuyerPayment("a", code)).isTrue();
+        assertThat(coldSecond.verifyBuyerPayment("a", code)).isTrue();
+        var revised = new CreateProductRequest.VariantRequest(variant, "月付", new BigDecimal("39.90"), 4, "",
+                "标准质保", "特价", "manual", "card_secret", "UP-CODE", "通用", "{\"时长\":\"月付\"}", null);
+        var update = new CreateProductRequest("数字商品测试", null, null, true, "", "", List.of(revised),
+                "digital", "AI 会员", "标准质保", "使用说明", "manual");
+        assertThatThrownBy(() -> products.update("a", product.id(), update))
+                .hasMessageContaining("变价规格缺少匹配新价格的可用收款码");
+        assertThat(jdbc.queryForObject("SELECT price_cents FROM product_variant WHERE id = ?", Integer.class, variant))
+                .isEqualTo(2990);
+        String replacement = createFixedQr("新价", 3990);
+        verifyQr(replacement);
+        products.update("a", product.id(), update);
+        mvc.perform(get("/api/merchant/payment-qrs/{id}/buyer-payment-check", replacement).with(merchant("a")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(true));
+        mvc.perform(get("/api/shops/a/products/{id}", product.id())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.variants[0].priceCents").value(3990))
+                .andExpect(jsonPath("$.variants[0].sellable").value(true));
+    }
+
+    @Test
+    void a007ConcurrentClaimScanAndColdBuyersKeepSingleCaseAndNotificationKeys() throws Exception {
+        var product = product("manual", "card_secret", null);
+        String code = createFixedQr("冷启测试码", 2990);
+        verifyQr(code);
+        String number = number(place(order(product, "{}")));
+        jdbc.update("UPDATE mall_order SET status = 'fulfill_failed' WHERE number = ?", number);
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        var restart = new FulfillmentExceptionQueue(jdbc, digitalStore, notifications, transactions, false);
+        var tx = new TransactionTemplate(transactions);
+        try (var workers = Executors.newFixedThreadPool(5)) {
+            tx.executeWithoutResult(status -> {
+                exceptionQueue.detectLocked(digitalStore.lock("a", number));
+                status.setRollbackOnly();
+            });
+            assertThat(exceptionQueue.find("a", number)).isNull();
+            assertThat(notificationsFor(number)).isZero();
+            restart.scan("a");
+            assertThat(notificationsFor(number)).isEqualTo(1);
+            jdbc.update("UPDATE fulfillment_exception_case SET escalation_due_at = CURRENT_TIMESTAMP(6) WHERE order_number = ?", number);
+            var gate = new CountDownLatch(1);
+            var claim = new FulfillmentExceptionQueue.Claim("checking", Instant.now().plusSeconds(900));
+            var claims = List.of("first", "second").stream().map(operator -> workers.submit(() -> {
+                if (!gate.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("claim start timed out");
+                try {
+                    restart.claim("a", number, operator, claim);
+                    return 200;
+                } catch (org.springframework.web.server.ResponseStatusException error) {
+                    return error.getStatusCode().value();
+                }
+            })).toList();
+            var scan = workers.submit(() -> {
+                if (!gate.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("scan start timed out");
+                restart.scan(null);
+                return null;
+            });
+            var firstApp = new FixedPaymentQr(jdbc, publisher, shopSettings);
+            var secondApp = new FixedPaymentQr(jdbc, publisher, shopSettings);
+            var coldReads = List.of(firstApp, secondApp).stream().map(app -> workers.submit(() -> {
+                if (!gate.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("cold buyer start timed out");
+                return app.verifyBuyerPayment("a", code);
+            })).toList();
+            gate.countDown();
+            assertThat(List.of(claims.get(0).get(10, TimeUnit.SECONDS), claims.get(1).get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+            scan.get(10, TimeUnit.SECONDS);
+            for (var read : coldReads) assertThat(read.get(10, TimeUnit.SECONDS)).isTrue();
+            int count = notificationsFor(number);
+            assertThat(count).isEqualTo(2);
+            restart.scan(null);
+            assertThat(notificationsFor(number)).isEqualTo(count);
+            assertThat(exceptionQueue.find("a", number).status()).isEqualTo("claimed");
+        } finally {
+            restart.stop();
+            jdbc.update("DELETE FROM payment_qr_attempt WHERE qr_id = ?", code);
+            jdbc.update("DELETE FROM payment_qr_audit WHERE qr_id = ?", code);
+            jdbc.update("DELETE FROM shop_payment_qr WHERE id = ?", code);
+            cleanLocalFirstFixture(product, number);
+        }
+    }
+
+    @Test
+    void a007ConcurrentConfirmAndReconciliationNeverTradeTwice() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String number = number(place(order(product, "{}")));
+        marked(number);
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        var enteredTrade = new CountDownLatch(1);
+        var releaseTrade = new CountDownLatch(1);
+        when(upstream.trade(any())).thenAnswer(command -> {
+            enteredTrade.countDown();
+            if (!releaseTrade.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("trade gate timed out");
+            throw new IllegalStateException("response lost after test charge");
+        });
+        when(upstream.queryByRequest(any())).thenReturn(new AiviphaoClient.Lookup(false, null, -1, -1, null, null, null));
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var first = executor.submit(() -> merchantAction(number, "confirm-and-deliver", "{\"mode\":\"upstream_api\"}")
+                    .andReturn().getResponse().getStatus());
+            try {
+                assertThat(enteredTrade.await(5, TimeUnit.SECONDS)).isTrue();
+                merchantAction(number, "confirm-and-deliver", "{\"mode\":\"upstream_api\"}").andExpect(status().isConflict());
+                jdbc.update("UPDATE mall_order SET upstream_next_check_at = CURRENT_TIMESTAMP(6) WHERE number = ?", number);
+                scheduler.reconcile();
+            } finally {
+                releaseTrade.countDown();
+            }
+            assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(200);
+            assertThat(jdbc.queryForObject("SELECT status FROM mall_order WHERE number = ?", String.class, number))
+                    .isEqualTo("reconcile_required");
+            verify(upstream, times(1)).trade(any());
+            assertThat(notificationsFor(number)).isEqualTo(1);
+        } finally {
+            cleanLocalFirstFixture(product, number);
+        }
+    }
+
+    @Test
+    void a007SingleAndBatchPublicationRequireAnyOnePayableInStockVariant() throws Exception {
+        var product = product("manual", "card_secret", null);
+        jdbc.update("UPDATE product SET published = FALSE WHERE id = ?", product.id());
+        String version = jdbc.queryForObject("SELECT updated_at FROM product WHERE id = ?", java.sql.Timestamp.class,
+                product.id()).toInstant().toString();
+        String initial = createFixedQr("原价码", 2990);
+        verifyQr(initial);
+        paymentQr.deactivate("a", initial, false, "merchant-a");
+        String path = "/api/merchant/products/{id}/publication";
+        String batch = """
+                {"published":true,"items":[{"id":"%s","version":"%s"}]}
+                """.formatted(product.id(), version);
+        mvc.perform(put(path, product.id()).with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"published\":true}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/merchant/products/publication/batch").with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content(batch))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].state").value("failed"));
+        verifyQr(createFixedQr("恢复码", 2990));
+        mvc.perform(post("/api/merchant/products/publication/batch").with(merchant("a")).with(csrf().asHeader())
+                        .contentType(MediaType.APPLICATION_JSON).content(batch))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].state").value("saved"));
+        mvc.perform(get("/api/shops/a/products").param("shop", "a"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.products[?(@.id == '%s')].sellable", product.id()).value(true));
+    }
+
+    @Test
+    void a007DisablingTheLastCodeDuringProbePreventsOrderInsertion() throws Exception {
+        var product = product("upstream_api", "card_secret", null);
+        String code = createFixedQr("竞态测试码", 2990);
+        verifyQr(code);
+        TestTransaction.flagForCommit();
+        TestTransaction.end();
+        var insideProbe = new CountDownLatch(1);
+        var continueProbe = new CountDownLatch(1);
+        when(upstream.inventoryForOrder(any(), any(), any(), any())).thenAnswer(call -> {
+            insideProbe.countDown();
+            if (!continueProbe.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("probe gate timed out");
+            return json.readTree("{\"count\":4}");
+        });
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var place = executor.submit(() -> place(order(product, "{}")).andReturn().getResponse().getStatus());
+            try {
+                assertThat(insideProbe.await(5, TimeUnit.SECONDS)).isTrue();
+                paymentQr.deactivate("a", code, false, "merchant-a");
+            } finally {
+                continueProbe.countDown();
+            }
+            assertThat(place.get(10, TimeUnit.SECONDS)).isEqualTo(409);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM mall_order_line WHERE product_id = ?", Long.class,
+                    product.id())).isZero();
+        } finally {
+            jdbc.update("DELETE FROM payment_qr_audit WHERE qr_id = ?", code);
+            jdbc.update("DELETE FROM shop_payment_qr WHERE id = ?", code);
+            cleanLocalFirstFixture(product);
+        }
+    }
+
+    private int notificationsFor(String number) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM monitor_notification WHERE route = ? AND event_key IS NOT NULL
+                """, Integer.class, "digital/orders/" + number);
     }
 
     @Test
@@ -282,7 +622,7 @@ class DigitalOrderMySqlTest {
                 """).andExpect(status().isConflict());
 
         merchantAction(number, "resolve-upstream", """
-                {"outcome":"not_charged","note":"Compared to the upstream account statement"}
+                {"outcome":"not_charged","note":"Compared to the upstream account statement","reference":"SUPPLIER-TEST-123"}
                 """).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("fulfill_failed"));
         merchantAction(number, "confirm-and-deliver", """
                 {"mode":"manual","manualSecret":"fallback-card"}
@@ -472,8 +812,9 @@ class DigitalOrderMySqlTest {
                 "标准质保", "", "upstream_api", "card_secret", "UP-CODE", "通用", "{\"时长\":\"月付\"}", null);
         var second = new CreateProductRequest.VariantRequest(null, "月付 B", new BigDecimal("29.90"), 99, "",
                 "标准质保", "", "upstream_api", "card_secret", "UP-CODE", "通用", "{\"时长\":\"月付\"}", null);
-        Product product = products.create("a", new CreateProductRequest("共享上游库存", null, null, true, "", "",
+        Product product = products.create("a", new CreateProductRequest("共享上游库存", null, null, false, "", "",
                 List.of(first, second), "digital", "AI 会员", "标准质保", "使用说明", "upstream_api"));
+        jdbc.update("UPDATE product SET published = TRUE WHERE id = ?", product.id());
         var probeEntered = new CountDownLatch(1);
         var releaseProbe = new CountDownLatch(1);
         org.mockito.Mockito.doAnswer(call -> {
@@ -576,8 +917,9 @@ class DigitalOrderMySqlTest {
                 "标准质保", "", "local_pool", "card_secret", null, null, null, null);
         var second = new CreateProductRequest.VariantRequest(null, "月付 B", new BigDecimal("29.90"), 99, "",
                 "标准质保", "", "local_pool", "card_secret", null, null, null, null);
-        Product product = products.create("a", new CreateProductRequest("共享通用卡测试", null, null, true, "", "",
+        Product product = products.create("a", new CreateProductRequest("共享通用卡测试", null, null, false, "", "",
                 List.of(first, second), "digital", "AI 会员", "标准质保", "使用说明", "local_pool"));
+        jdbc.update("UPDATE product SET published = TRUE WHERE id = ?", product.id());
         importCards("{\"productId\":\"" + product.id() + "\",\"cards\":\"only-one-shared-card\"}")
                 .andExpect(status().isOk());
         var body1 = (tools.jackson.databind.node.ObjectNode) json.readTree(order(product, "{}")).deepCopy();
@@ -741,6 +1083,7 @@ class DigitalOrderMySqlTest {
     private void cleanLocalFirstFixture(Product product, String... numbers) {
         for (String number : numbers) {
             jdbc.update("DELETE FROM monitor_notification WHERE shop_id = 'a' AND route = ?", "digital/orders/" + number);
+            jdbc.update("DELETE FROM fulfillment_exception_case WHERE order_number = ?", number);
             jdbc.update("DELETE FROM mall_order_line WHERE order_number = ?", number);
             jdbc.update("DELETE FROM mall_order WHERE number = ?", number);
         }
@@ -1093,8 +1436,8 @@ class DigitalOrderMySqlTest {
         verifyQr(backup);
         jdbc.update("UPDATE shop_payment_qr SET image_url = 'damaged' WHERE id = ?", damaged);
         paymentQr.checkImages();
-        assertThat(paymentQr.healthy(damaged)).isFalse();
-        assertThat(paymentQr.healthy(backup)).isTrue();
+        assertThat(paymentQr.list("a")).filteredOn(code -> code.id().equals(damaged)).singleElement().satisfies(code -> assertThat(code.imageOk()).isFalse());
+        assertThat(paymentQr.list("a")).filteredOn(code -> code.id().equals(backup)).singleElement().satisfies(code -> assertThat(code.imageOk()).isTrue());
         place(order(product, "{}")).andExpect(status().isOk()).andExpect(jsonPath("$.paymentQrId").value(backup));
     }
 
@@ -1180,7 +1523,7 @@ class DigitalOrderMySqlTest {
                     .andExpect(jsonPath("$.status").value("cancelled")).andExpect(jsonPath("$.closeKind").value("refunded"));
         }
         mvc.perform(get(PUBLIC + "/{number}", order).with(guestIp()).header(TOKEN_HEADER, TOKEN))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.closedAt").isString()).andExpect(jsonPath("$.cancelReason").value(reason))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.closedAt").isString()).andExpect(jsonPath("$.cancelReason").doesNotHaveJsonPath())
                 .andExpect(jsonPath("$.refundReference").doesNotHaveJsonPath()).andExpect(jsonPath("$.deliverySecret").doesNotExist());
         assertThat(jdbc.queryForObject("SELECT outcome FROM payment_receipt WHERE order_number = ?", String.class, order)).isEqualTo("refunded");
         assertThat(jdbc.queryForObject("SELECT refund_reference FROM payment_receipt WHERE order_number = ?", String.class, order)).isEqualTo("refund-test");
@@ -1213,7 +1556,7 @@ class DigitalOrderMySqlTest {
                 """, order, now);
         refundAction(order, "start-refund", "{}", "a").andExpect(status().isOk());
         refundAction(order, "refund-and-cancel", """
-                {"reason":"上游已退款，现已原路退回买家款项","refunded":true,"refundCents":2990,"refundedAt":"%s"}
+                {"reason":"上游已退款，现已原路退回买家款项","refunded":true,"refundCents":2990,"refundedAt":"%s","refundReference":"BUYER-REFUND-TEST"}
                 """.formatted(now), "a").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("cancelled"));
         assertThat(jdbc.queryForObject("SELECT outcome FROM payment_receipt WHERE order_number = ?", String.class, order)).isEqualTo("refunded");
         assertThat(jdbc.queryForObject("SELECT stock FROM product WHERE id = ?", Integer.class, product.id())).isEqualTo(4);
@@ -1234,7 +1577,7 @@ class DigitalOrderMySqlTest {
         assertThat(digitalStore.syncUpstreamStock("a", product.id(), variant, "UP-CODE", "通用", sku, 0)).isTrue();
         var now = LocalDateTime.now(PaymentReceipts.RECEIPT_ZONE).withNano(0);
         refundAction(order, "refund-and-cancel", """
-                {"reason":"已原路退款","refunded":true,"refundCents":2990,"refundedAt":"%s",
+                {"reason":"已原路退款","refunded":true,"refundCents":2990,"refundedAt":"%s","refundReference":"STOCK-REFUND-TEST",
                  "payment":{"receivedAt":"%s","receivedCents":2990}}
                 """.formatted(now, now), "a").andExpect(status().isOk());
         assertThat(jdbc.queryForObject("SELECT stock FROM product_variant WHERE id = ?", Integer.class, variant)).isZero();
@@ -1372,6 +1715,7 @@ class DigitalOrderMySqlTest {
     @Test
     void monitorRetriesNotificationAndRejectsCrossShopRetry() throws Exception {
         String title = "监控通知测试";
+        jdbc.update("UPDATE monitor_notification SET status = 'sent' WHERE status <> 'sent'");
         notifications.enqueue("a", title, "test", "digital/monitor", "red");
         long id = notifications.recent("a").getFirst().id();
         when(notify.deliver("a", title, "test", "digital/monitor", "red"))
@@ -1429,8 +1773,11 @@ class DigitalOrderMySqlTest {
     private Product product(String mode, String kind, String fields, String upstreamCode) {
         var sku = new CreateProductRequest.VariantRequest(null, "月付", new BigDecimal("29.90"), 4, "",
                 "标准质保", "特价", mode, kind, upstreamCode, "通用", "{\"时长\":\"月付\"}", fields);
-        return products.create("a", new CreateProductRequest("数字商品测试", null, null, true, "", "", List.of(sku),
+        var product = products.create("a", new CreateProductRequest("数字商品测试", null, null, false, "", "", List.of(sku),
                 "digital", "AI 会员", "标准质保", "使用说明", mode));
+        // Fulfillment fixtures represent products listed before the publication gate.
+        jdbc.update("UPDATE product SET published = TRUE WHERE id = ?", product.id());
+        return product;
     }
 
     private static String order(Product product, String inputs) {

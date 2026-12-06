@@ -18,12 +18,14 @@ class MonitorBusinessChecks {
     private final FixedPaymentQr qr;
     private final DigitalShopSettings settings;
     private final MonitorAlerts alerts;
+    private final FulfillmentExceptionQueue exceptions;
 
-    MonitorBusinessChecks(JdbcTemplate jdbc, FixedPaymentQr qr, DigitalShopSettings settings, MonitorAlerts alerts) {
+    MonitorBusinessChecks(JdbcTemplate jdbc, FixedPaymentQr qr, DigitalShopSettings settings, MonitorAlerts alerts, FulfillmentExceptionQueue exceptions) {
         this.jdbc = jdbc;
         this.qr = qr;
         this.settings = settings;
         this.alerts = alerts;
+        this.exceptions = exceptions;
     }
 
     void check(String shop) {
@@ -83,22 +85,22 @@ class MonitorBusinessChecks {
     }
 
     private void checkOrders(String shop) {
+        exceptions.scan(shop);
         var findings = jdbc.query("""
                 SELECT o.number, CASE
-                    WHEN o.status = 'paid_pending_confirm' AND o.buyer_marked_paid_at <= TIMESTAMPADD(MINUTE, -10, CURRENT_TIMESTAMP(6)) THEN 'payment'
-                    WHEN o.status = 'delivering' AND o.delivery_mode = 'manual' AND o.delivery_kind = 'direct_recharge'
-                      AND COALESCE(o.manual_delivery_started_at, o.confirmed_paid_at) <= TIMESTAMPADD(MINUTE, -30, CURRENT_TIMESTAMP(6)) THEN 'recharge'
-                    WHEN o.status = 'refund_pending' AND o.refund_started_at <= TIMESTAMPADD(MINUTE, -30, CURRENT_TIMESTAMP(6)) THEN 'refund'
+                    WHEN o.status = 'paid_pending_confirm' AND c.order_number IS NULL AND o.buyer_marked_paid_at <= TIMESTAMPADD(MINUTE, -10, CURRENT_TIMESTAMP(6)) THEN 'payment'
+                    WHEN o.status = 'refund_pending' AND c.order_number IS NULL
+                      AND o.refund_started_at <= TIMESTAMPADD(MINUTE, -30, CURRENT_TIMESTAMP(6)) THEN 'refund'
                 END AS backlog_kind
-                FROM mall_order o WHERE o.shop_id = ? AND o.order_type = 'digital'
-                    AND o.status IN ('paid_pending_confirm', 'delivering', 'refund_pending')
+                FROM mall_order o LEFT JOIN fulfillment_exception_case c ON c.order_number = o.number
+                WHERE o.shop_id = ? AND o.order_type = 'digital'
+                    AND o.status IN ('paid_pending_confirm', 'refund_pending')
                 HAVING backlog_kind IS NOT NULL ORDER BY o.created_at, o.number
                 """, (row, index) -> {
             String number = row.getString(1);
             String kind = row.getString(2);
             String title = switch (kind) {
                 case "payment" -> "待核款超过 10 分钟";
-                case "recharge" -> "手动直充待核验超过 30 分钟";
                 default -> "退款处理超过 30 分钟";
             };
             return new Finding("order_backlog:" + kind + ":" + number, "warning", title, title + " · 订单 " + number,
@@ -111,17 +113,24 @@ class MonitorBusinessChecks {
         return jdbc.queryForObject("""
                 SELECT COUNT(CASE WHEN o.status = 'paid_pending_confirm' THEN 1 END) AS payment,
                     COUNT(CASE WHEN o.status = 'reconcile_required' OR (
-                        o.delivery_mode = 'upstream_api' AND o.status IN ('fulfilling', 'delivering') AND o.upstream_alerted_at IS NOT NULL
+                        o.delivery_mode = 'upstream_api' AND o.status IN ('fulfilling', 'delivering')
+                        AND EXISTS (SELECT 1 FROM fulfillment_exception_case c
+                            WHERE c.order_number = o.number AND c.status IN ('open', 'claimed'))
                     ) THEN 1 END) AS reconcile,
                     COUNT(CASE WHEN o.status = 'delivering' AND o.delivery_mode = 'manual' AND o.delivery_kind = 'direct_recharge' THEN 1 END) AS recharge,
                     COUNT(CASE WHEN o.status = 'refund_pending' THEN 1 END) AS refund,
                     (SELECT COUNT(*) FROM payment_receipt r JOIN mall_order late ON late.number = r.order_number
-                     WHERE late.shop_id = ? AND late.order_type = 'digital' AND r.outcome = 'late') AS late_payments
+                     WHERE late.shop_id = ? AND late.order_type = 'digital' AND r.outcome = 'late') AS late_payments,
+                    (SELECT COUNT(*) FROM fulfillment_exception_case WHERE shop_id = ? AND status IN ('open', 'claimed')),
+                    (SELECT COALESCE(MAX(TIMESTAMPDIFF(SECOND, first_detected_at, CURRENT_TIMESTAMP(6))), 0)
+                     FROM fulfillment_exception_case WHERE shop_id = ? AND status = 'open'),
+                    (SELECT COUNT(*) FROM monitor_notification WHERE shop_id = ? AND event_key LIKE 'fulfillment:%' AND status = 'failed')
                 FROM mall_order o WHERE o.shop_id = ? AND o.order_type = 'digital'
                   AND o.status IN ('paid_pending_confirm', 'reconcile_required', 'fulfilling', 'delivering', 'refund_pending')
-                """, (row, index) -> new PendingOrders(row.getInt(1), row.getInt(2), row.getInt(3), row.getInt(4), row.getInt(5)), shop, shop);
+                """, (row, index) -> new PendingOrders(row.getInt(1), row.getInt(2), row.getInt(3), row.getInt(4), row.getInt(5), row.getInt(6), row.getLong(7), row.getInt(8)), shop, shop, shop, shop, shop);
     }
 
-    record PendingOrders(int paidPendingConfirm, int reconcileRequired, int manualRecharge, int refundPending, int latePendingRefund) {}
+    record PendingOrders(int paidPendingConfirm, int reconcileRequired, int manualRecharge, int refundPending, int latePendingRefund,
+                         int fulfillmentExceptions, long oldestUnclaimedSeconds, int exceptionNotificationsFailed) {}
     private record PayableVariant(String product, String id, String name, long cents) {}
 }

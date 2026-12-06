@@ -243,6 +243,9 @@ async function copy(field: CopyField, value: string) {
         </div>
       </section>
 
+      <p v-if="order.buyerProgress" class="digital-muted">{{ order.buyerProgress }}
+        <template v-if="order.nextReplyAt"> · 下次答复 {{ new Date(order.nextReplyAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）</template>
+      </p>
       <OrderProgress v-if="order.status !== 'unpaid'" :order="order" :last-refresh="lastRefresh"
         :refresh-failed="refreshFailed" :polling="tracking.has(order.status)" />
       <div v-if="order.status === 'unpaid'" class="digital-paybox">

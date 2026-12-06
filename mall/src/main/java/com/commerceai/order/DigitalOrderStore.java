@@ -22,9 +22,13 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 public class DigitalOrderStore {
     private static final String ORDERS = """
-            SELECT o.*, q.label AS payment_qr_label, i.shop_name, i.product_id, i.variant_id, i.item_name, i.variant_name, i.quantity
+            SELECT o.*, q.label AS payment_qr_label, i.shop_name, i.product_id, i.variant_id, i.item_name, i.variant_name, i.quantity,
+                   c.status AS exception_status, c.exception_kind,
+                   CASE WHEN c.status = 'claimed' AND o.status NOT IN ('delivered', 'cancelled') THEN c.buyer_progress_code END AS buyer_progress_code,
+                   CASE WHEN c.status = 'claimed' AND o.status NOT IN ('delivered', 'cancelled') THEN c.next_reply_at END AS next_reply_at
             FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
             LEFT JOIN shop_payment_qr q ON q.id = o.payment_qr_id AND q.shop_id = o.shop_id
+            LEFT JOIN fulfillment_exception_case c ON c.order_number = o.number AND c.shop_id = o.shop_id
             WHERE o.order_type = 'digital'
             """;
     private static final TypeReference<Map<String, String>> INPUTS = new TypeReference<>() {};
@@ -56,10 +60,12 @@ public class DigitalOrderStore {
     Optional<PublicOrderLookupView> guestProgress(String number, String phone, String shop) {
         String sql = """
                 SELECT o.number, o.status, i.item_name, i.variant_name, i.quantity, o.total_cents,
-                       o.created_at, o.buyer_marked_paid_at, o.confirmed_paid_at, o.delivered_at,
+                       o.created_at, o.buyer_marked_paid_at, o.confirmed_paid_at, o.delivered_at, c.buyer_progress_code, c.next_reply_at,
                        (o.status = 'delivered' AND o.delivery_kind = 'card_secret'
                         AND o.guest_query_token_hash IS NOT NULL AND o.delivery_secret IS NOT NULL) AS can_view_secret
                 FROM mall_order o JOIN mall_order_line i ON i.order_number = o.number AND i.line_number = 1
+                LEFT JOIN fulfillment_exception_case c ON c.order_number = o.number AND c.shop_id = o.shop_id
+                    AND c.status = 'claimed' AND o.status NOT IN ('delivered', 'cancelled')
                 WHERE o.order_type = 'digital' AND o.customer_id IS NULL AND o.number = ? AND o.buyer_phone = ?
                 """;
         if (shop != null) sql += " AND o.shop_id = ?";
@@ -72,7 +78,8 @@ public class DigitalOrderStore {
                 row.getString("status"), row.getString("item_name"), row.getString("variant_name"),
                 row.getInt("quantity"), row.getLong("total_cents"), instant(row, "created_at"),
                 instant(row, "buyer_marked_paid_at"), instant(row, "confirmed_paid_at"),
-                instant(row, "delivered_at"), row.getBoolean("can_view_secret"))).stream().findFirst();
+                instant(row, "delivered_at"), row.getBoolean("can_view_secret"),
+                FulfillmentExceptionQueue.buyerProgress(row.getString("buyer_progress_code")), instant(row, "next_reply_at"))).stream().findFirst();
     }
 
     private Row map(ResultSet row, int index) throws SQLException {
@@ -93,7 +100,8 @@ public class DigitalOrderStore {
                 instant(row, "upstream_resolved_at"), row.getString("upstream_resolution_note"),
                 row.getString("payment_qr_id"), row.getString("payment_qr_label"), row.getString("legacy_qr_url"),
                 instant(row, "merchant_viewed_at"), instant(row, "closed_at"), row.getString("close_kind"),
-                row.getString("cancel_reason"), row.getString("refund_previous_status"), row.getString("stock_reserve_source"));
+                row.getString("cancel_reason"), row.getString("refund_previous_status"), row.getString("stock_reserve_source"),
+                row.getString("exception_status"), row.getString("exception_kind"), row.getString("buyer_progress_code"), instant(row, "next_reply_at"));
     }
 
     private static Instant instant(ResultSet row, String column) throws SQLException {
@@ -415,5 +423,5 @@ public class DigitalOrderStore {
                Long cost, String upstreamStatus, String upstreamError, Instant nextCheckAt, String resolvedBy,
                Instant resolvedAt, String resolutionNote, String paymentQrId, String paymentQrLabel, String legacyQrUrl,
                Instant merchantViewedAt, Instant closedAt, String closeKind, String cancelReason, String refundPreviousStatus,
-               String reserveSource) {}
+               String reserveSource, String exceptionStatus, String exceptionKind, String buyerProgressCode, Instant nextReplyAt) {}
 }

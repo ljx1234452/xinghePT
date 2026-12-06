@@ -14,10 +14,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import com.commerceai.product.PublicCatalogChanged;
 import javax.imageio.ImageIO;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,17 +34,23 @@ import static com.commerceai.order.DigitalOrders.notFound;
 import static com.commerceai.order.DigitalShopSettings.bad;
 
 @Service
-class FixedPaymentQr {
+public class FixedPaymentQr {
     private static final Duration VALIDITY = Duration.ofMinutes(40);
+    private static final Duration FAILED_VALIDITY = Duration.ofSeconds(30);
+    private static final int INSPECTION_BATCH = 8;
+    private static final Semaphore INSPECTIONS = new Semaphore(4);
+    private static final String ACTIVE_QR = "q.enabled = TRUE AND q.revoked = FALSE AND q.verified_at IS NOT NULL";
     private static final Set<String> REPORT_REASONS = Set.of("invalid", "network", "failed", "debited");
     private final JdbcTemplate jdbc;
     private final ApplicationEventPublisher events;
-    private final ConcurrentHashMap<String, Check> cache = new ConcurrentHashMap<>();
+    private final DigitalShopSettings settings;
+    private final ConcurrentHashMap<CheckKey, Check> cache = new ConcurrentHashMap<>();
     private volatile Instant lastImageScan;
 
-    FixedPaymentQr(JdbcTemplate jdbc, ApplicationEventPublisher events) {
+    FixedPaymentQr(JdbcTemplate jdbc, ApplicationEventPublisher events, DigitalShopSettings settings) {
         this.jdbc = jdbc;
         this.events = events;
+        this.settings = settings;
     }
 
     boolean configured(String shop) {
@@ -49,15 +60,15 @@ class FixedPaymentQr {
 
     List<Summary> list(String shop) {
         return jdbc.query("""
-                SELECT id, channel, amount_cents, product_id, variant_id, label, enabled, revoked, verified_at, verified_by
+                SELECT id, channel, amount_cents, product_id, variant_id, label, enabled, revoked, verified_at, verified_by, image_hash
                 FROM shop_payment_qr WHERE shop_id = ? ORDER BY updated_at DESC, id
                 """, (row, index) -> {
             String id = row.getString("id");
-            var checked = cache.get(id);
+            var checked = cache.get(new CheckKey(id, row.getString("image_hash")));
             var verified = row.getTimestamp("verified_at");
             return new Summary(id, row.getString("channel"), row.getLong("amount_cents"), row.getString("product_id"),
                     row.getString("variant_id"), row.getString("label"), row.getBoolean("enabled"), row.getBoolean("revoked"),
-                    verified == null ? null : verified.toInstant(), row.getString("verified_by"), healthy(id),
+                    verified == null ? null : verified.toInstant(), row.getString("verified_by"), checked != null && checked.good() && checked.at().plus(VALIDITY).isAfter(Instant.now()),
                     checked == null ? null : checked.at());
         }, shop);
     }
@@ -82,7 +93,7 @@ class FixedPaymentQr {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, id, shop, channel, input.amountCents(), product, variant, label, image, hash(image), operator);
         audit(id, "uploaded", operator);
-        cache.put(id, new Check(Instant.now(), true));
+        cache.put(new CheckKey(id, hash(image)), new Check(Instant.now(), true));
         return id;
     }
 
@@ -96,13 +107,21 @@ class FixedPaymentQr {
     @Transactional
     void verify(String shop, String id, String operator) {
         var image = image(shop, id);
-        if (!inspect(image)) throw conflict("图片无法识别，请上传新版本");
+        if (!inspect(image, true)) throw conflict("图片无法识别，请上传新版本");
+        jdbc.queryForList("SELECT id FROM platform_shop WHERE id = ? FOR UPDATE", String.class, shop);
         if (jdbc.update("""
                 UPDATE shop_payment_qr SET verified_at = CURRENT_TIMESTAMP(6), verified_by = ?, enabled = TRUE,
                     updated_by = ?, updated_at = CURRENT_TIMESTAMP(6)
-                WHERE shop_id = ? AND id = ? AND revoked = FALSE
-                """, operator, operator, shop, id) == 0) throw conflict("已紧急撤销的码请重新上传并核验");
+                WHERE shop_id = ? AND id = ? AND revoked = FALSE AND image_hash = ?
+                """, operator, operator, shop, id, image.hash()) == 0) throw conflict("已紧急撤销的码请重新上传并核验");
+        var scope = jdbc.query("""
+                SELECT product_id, variant_id, amount_cents, channel FROM shop_payment_qr WHERE shop_id = ? AND id = ?
+                """, (row, index) -> new PaymentScope(row.getString(1), row.getString(2), row.getLong(3), row.getString(4)),
+                shop, id).getFirst();
+        if (!verifyBuyerPayment(shop, scope.product(), scope.variant(), scope.amount(), scope.channel(), true)
+                || buyerImage(shop, id) == null) throw conflict("买家付款页无法读取收款码");
         audit(id, "verified", operator);
+        events.publishEvent(new PublicCatalogChanged(shop));
     }
 
     @Transactional
@@ -112,7 +131,26 @@ class FixedPaymentQr {
                 WHERE shop_id = ? AND id = ?
                 """, revoke, operator, shop, id) == 0) throw notFound();
         audit(id, revoke ? "revoked" : "disabled", operator);
-        if (revoke) cache.remove(id);
+        events.publishEvent(new PublicCatalogChanged(shop));
+    }
+
+    boolean verifyBuyerPayment(String shop, String id) {
+        var targets = jdbc.query("""
+                SELECT p.id, v.id, v.price_cents, q.channel
+                FROM shop_payment_qr q
+                JOIN product p ON p.tenant_id = q.shop_id AND (q.product_id IS NULL OR q.product_id = p.id)
+                JOIN product_variant v ON v.product_id = p.id AND (q.variant_id IS NULL OR q.variant_id = v.id)
+                    AND v.price_cents = q.amount_cents
+                WHERE q.shop_id = ? AND q.id = ? AND %s AND p.product_type = 'digital' AND p.published = TRUE AND p.stock > 0 AND v.stock > 0
+                ORDER BY v.stock DESC, p.id, v.id
+                LIMIT 1
+                """.formatted(ACTIVE_QR),
+                (row, index) -> new PaymentScope(row.getString(1), row.getString(2), row.getLong(3), row.getString(4)),
+                shop, id);
+        if (targets.isEmpty()) return false;
+        var target = targets.getFirst();
+        return verifyBuyerPayment(shop, target.product(), target.variant(), target.amount(), target.channel(), false)
+                && buyerImage(shop, id) != null;
     }
 
     private void audit(String id, String action, String operator) {
@@ -125,19 +163,89 @@ class FixedPaymentQr {
                 """, Boolean.class, order));
     }
 
+    public boolean hasAvailablePayment(String shop, String product, String variant, long amount) {
+        if (!configured(shop)) return legacyImage(shop, "wechat_qr") != null || legacyImage(shop, "alipay_qr") != null;
+        return pick(shop, "wechat_qr", product, variant, amount, null, false) != null
+                || pick(shop, "alipay_qr", product, variant, amount, null, false) != null;
+    }
+
+    public Map<String, Availability> catalogAvailability(String shop) {
+        boolean fixed = configured(shop);
+        boolean legacy = !fixed && (legacyImage(shop, "wechat_qr") != null || legacyImage(shop, "alipay_qr") != null);
+        var result = new HashMap<String, Availability>();
+        var byCode = new HashMap<CheckKey, Boolean>();
+        var remaining = new java.util.concurrent.atomic.AtomicInteger(INSPECTION_BATCH);
+        String matches = fixed ? """
+                LEFT JOIN shop_payment_qr q ON q.shop_id = p.tenant_id AND q.amount_cents = v.price_cents
+                  AND q.channel IN ('wechat_qr', 'alipay_qr') AND %s
+                  AND (q.product_id IS NULL OR q.product_id = p.id)
+                  AND (q.variant_id IS NULL OR q.variant_id = v.id)
+                """.formatted(ACTIVE_QR) : "LEFT JOIN shop_payment_qr q ON FALSE";
+        var candidates = jdbc.query("""
+                SELECT p.id, v.stock, q.id, q.image_hash
+                FROM product p JOIN product_variant v ON v.product_id = p.id
+                %s
+                WHERE p.tenant_id = ? AND p.published = TRUE AND p.product_type = 'digital'
+                ORDER BY v.stock DESC, p.id, v.id, q.id
+                """.formatted(matches), (row, index) -> {
+            String id = row.getString(3);
+            return new CatalogCandidate(row.getString(1), row.getInt(2),
+                    id == null ? null : new CheckKey(id, row.getString(4)));
+        }, shop);
+        for (var candidate : candidates) {
+            boolean available = legacy || candidate.code() != null && byCode.computeIfAbsent(candidate.code(), code -> {
+                var check = cache.get(code);
+                if (fresh(check)) return check.good();
+                return remaining.getAndDecrement() > 0 && inspectCandidate(shop, code);
+            });
+            var previous = result.getOrDefault(candidate.product(), new Availability(false, false));
+            result.put(candidate.product(), new Availability(previous.paymentAvailable() || available,
+                    previous.sellable() || (available && candidate.stock() > 0)));
+        }
+        return result;
+    }
+
+    boolean hasAvailablePayment(String shop, String product, String variant, long amount, String channel) {
+        return configured(shop) ? pick(shop, channel, product, variant, amount, null, false) != null
+                : legacyImage(shop, channel) != null;
+    }
+
+    String legacyImage(String shop, String channel) {
+        try {
+            return DigitalShopSettings.image(settings.get(shop).qr(channel));
+        } catch (org.springframework.web.server.ResponseStatusException invalid) {
+            return null;
+        }
+    }
+
+    boolean verifyBuyerPayment(String shop, String product, String variant, long amount, String channel, boolean lock) {
+        String id = pick(shop, channel, product, variant, amount, null, lock);
+        return id != null && buyerImage(shop, id) != null;
+    }
+
     String pick(String shop, String channel, String product, String variant, long amount, String order, boolean lock) {
         String query = """
-                SELECT q.id FROM shop_payment_qr q
+                SELECT q.id, q.image_hash FROM shop_payment_qr q
                 WHERE q.shop_id = ? AND q.channel = ? AND q.amount_cents = ?
-                  AND q.enabled = TRUE AND q.revoked = FALSE AND q.verified_at IS NOT NULL
+                  AND %s
                   AND (q.product_id IS NULL OR q.product_id = ?)
                   AND (q.variant_id IS NULL OR q.variant_id = ?)
                   AND NOT EXISTS (SELECT 1 FROM payment_qr_attempt a WHERE a.order_number = ? AND a.qr_id = q.id)
                 ORDER BY (q.variant_id IS NOT NULL) DESC, (q.product_id IS NOT NULL) DESC,
                     (q.last_used_at IS NOT NULL), q.last_used_at, q.id
-                """;
-        return jdbc.queryForList(query + (lock ? " FOR UPDATE" : ""), String.class, shop, channel, amount,
-                product, variant, order).stream().filter(this::healthy).findFirst().orElse(null);
+                """.formatted(ACTIVE_QR);
+        var candidates = jdbc.query(query + (lock ? " FOR UPDATE" : ""),
+                (row, index) -> new CheckKey(row.getString(1), row.getString(2)), shop, channel, amount, product, variant, order);
+        int remaining = INSPECTION_BATCH;
+        for (var candidate : candidates) {
+            var check = cache.get(candidate);
+            if (fresh(check)) {
+                if (check.good()) return candidate.id();
+            } else if (!lock && remaining-- > 0 && inspectCandidate(shop, candidate)) {
+                return candidate.id();
+            }
+        }
+        return null;
     }
 
     void assign(String order, String id) {
@@ -147,10 +255,17 @@ class FixedPaymentQr {
     }
 
     String buyerImage(String shop, String id) {
-        if (!healthy(id)) return null;
-        return jdbc.queryForList("""
-                SELECT image_url FROM shop_payment_qr WHERE shop_id = ? AND id = ? AND revoked = FALSE
-                """, String.class, shop, id).stream().findFirst().orElse(null);
+        var image = jdbc.query("""
+                SELECT id, shop_id, label, image_url, image_hash FROM shop_payment_qr
+                WHERE shop_id = ? AND id = ? AND revoked = FALSE
+                """, (row, index) -> new Image(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getString(5)),
+                shop, id).stream().findFirst().orElse(null);
+        if (image == null) return null;
+        var check = cache.get(new CheckKey(id, image.hash()));
+        if (fresh(check)) return check.good() ? image.url() : null;
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) return null;
+        return inspect(image, false) ? image.url() : null;
     }
 
     void report(DigitalOrderStore.Row order, String id, String reason) {
@@ -178,11 +293,6 @@ class FixedPaymentQr {
         }
     }
 
-    boolean healthy(String id) {
-        var status = cache.get(id);
-        return status != null && status.good() && status.at().plus(VALIDITY).isAfter(Instant.now());
-    }
-
     boolean imageScanFresh() {
         Instant scanned = lastImageScan;
         return scanned != null && scanned.plus(VALIDITY).isAfter(Instant.now());
@@ -190,20 +300,53 @@ class FixedPaymentQr {
 
     @Scheduled(initialDelay = 1000, fixedDelay = 900_000)
     void checkImages() {
-        jdbc.query("""
-                SELECT q.id, q.shop_id, q.label, q.image_url, q.image_hash FROM shop_payment_qr q
-                WHERE q.revoked = FALSE AND (q.enabled = TRUE OR EXISTS (
-                    SELECT 1 FROM mall_order o WHERE o.payment_qr_id = q.id AND o.status = 'unpaid'))
-                """, row -> {
-            inspect(new Image(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getString(5)));
-        });
+        String after = "";
+        while (!Thread.currentThread().isInterrupted()) {
+            var batch = jdbc.query("""
+                    SELECT q.id, q.shop_id, q.label, q.image_url, q.image_hash FROM shop_payment_qr q
+                    WHERE q.id > ? AND q.revoked = FALSE AND (q.enabled = TRUE OR EXISTS (
+                        SELECT 1 FROM mall_order o WHERE o.payment_qr_id = q.id AND o.status = 'unpaid'))
+                    ORDER BY q.id LIMIT 32
+                    """, (row, index) -> new Image(row.getString(1), row.getString(2), row.getString(3),
+                    row.getString(4), row.getString(5)), after);
+            if (batch.isEmpty()) break;
+            batch.forEach(image -> inspect(image, true));
+            after = batch.getLast().id();
+        }
+        var oldest = Instant.now().minus(VALIDITY.multipliedBy(2));
+        cache.entrySet().removeIf(entry -> entry.getValue().at().isBefore(oldest));
         lastImageScan = Instant.now();
     }
 
-    private boolean inspect(Image image) {
-        boolean good = image.hash().equals(hash(image.url())) && readable(image.url());
-        cache.put(image.id(), new Check(Instant.now(), good));
-        return good;
+    private boolean inspectCandidate(String shop, CheckKey candidate) {
+        var images = jdbc.query("""
+                SELECT id, shop_id, label, image_url, image_hash FROM shop_payment_qr
+                WHERE shop_id = ? AND id = ? AND image_hash = ? AND enabled = TRUE AND revoked = FALSE
+                """, (row, index) -> new Image(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getString(5)),
+                shop, candidate.id(), candidate.hash());
+        return !images.isEmpty() && inspect(images.getFirst(), false);
+    }
+
+    private static boolean fresh(Check check) {
+        return check != null && check.at().plus(check.good() ? VALIDITY : FAILED_VALIDITY).isAfter(Instant.now());
+    }
+
+    private boolean inspect(Image image, boolean refresh) {
+        var key = new CheckKey(image.id(), image.hash());
+        var old = cache.get(key);
+        var result = cache.compute(key, (candidate, previous) -> {
+            if ((!refresh || previous != old) && fresh(previous)) return previous;
+            INSPECTIONS.acquireUninterruptibly();
+            try {
+                return new Check(Instant.now(), image.hash().equals(hash(image.url())) && readable(image.url()));
+            } finally {
+                INSPECTIONS.release();
+            }
+        });
+        if (old == null || old.good() != result.good()) {
+            events.publishEvent(new PublicCatalogChanged(image.shop()));
+        }
+        return result.good();
     }
 
     private static boolean readable(String image) {
@@ -248,5 +391,9 @@ class FixedPaymentQr {
     record Summary(String id, String channel, long amountCents, String productId, String variantId, String label,
                    boolean enabled, boolean revoked, Instant verifiedAt, String verifiedBy, boolean imageOk, Instant checkedAt) {}
     record Image(String id, String shop, String label, String url, String hash) {}
+    private record CheckKey(String id, String hash) {}
+    public record Availability(boolean paymentAvailable, boolean sellable) {}
+    private record CatalogCandidate(String product, int stock, CheckKey code) {}
+    private record PaymentScope(String product, String variant, long amount, String channel) {}
     private record Check(Instant at, boolean good) {}
 }

@@ -587,8 +587,10 @@ class MerchantCardPoolMySqlTest {
     private Product createDigitalProduct(String shop, String mode, String name) {
         var variant = new CreateProductRequest.VariantRequest(null, name, new BigDecimal("29.90"), 0, "",
                 "标准质保", "特价", mode, "card_secret", "UP-CODE", "通用", "{\"时长\":\"月付\"}", null);
-        return products.create(shop, new CreateProductRequest(name, null, null, true, "", "", List.of(variant),
+        var product = products.create(shop, new CreateProductRequest(name, null, null, false, "", "", List.of(variant),
                 "digital", "AI 会员", "标准质保", "使用说明", mode));
+        jdbc.update("UPDATE product SET published = TRUE WHERE id = ?", product.id());
+        return product;
     }
 
     private void importCards(String shop, String productId, String variantId, String cards) throws Exception {

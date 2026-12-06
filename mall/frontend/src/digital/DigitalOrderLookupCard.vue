@@ -42,6 +42,9 @@ const guidance: Record<DigitalStatus, string> = {
         <time v-if="step.at" :datetime="step.at">{{ dateFormat.format(new Date(step.at)) }}</time>
       </li>
     </ol>
+    <p v-if="order.buyerProgress" class="digital-muted">{{ order.buyerProgress }}
+      <template v-if="order.nextReplyAt"> · 下次答复 {{ new Date(order.nextReplyAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）</template>
+    </p>
     <p v-if="order.status === 'delivered' && order.canViewSecretWithGuestToken" class="digital-muted">
       请使用游客查询凭证查看卡密。凭证遗失时，可联系店主人工核验。
     </p>
