@@ -5,6 +5,7 @@
  * - 严禁虚构主体、假备案号或未兑现承诺。
  */
 import { nextTick, shallowRef, useTemplateRef } from 'vue'
+import xingheLogo from '../assets/brand/xinghe-logo.jpg'
 
 defineProps<{
   shopName?: string
@@ -102,7 +103,7 @@ function closePolicy() {
   <footer class="storefront-footer" aria-label="品牌与服务说明">
     <div class="storefront-footer-inner">
       <div class="footer-brand-row">
-        <span class="footer-brand-mark" aria-hidden="true">星</span>
+        <img class="footer-brand-mark" :src="xingheLogo" alt="" width="40" height="40" decoding="async" />
         <div class="footer-brand-copy">
           <div class="footer-brand-title">
             <strong>拓行 · 星河商城</strong>
@@ -180,16 +181,15 @@ function closePolicy() {
   gap: 12px;
 }
 .footer-brand-mark {
-  display: grid;
+  display: block;
   flex: 0 0 auto;
   width: 40px;
   height: 40px;
-  place-items: center;
+  border: 1px solid rgba(148, 184, 255, 0.24);
   border-radius: 10px;
-  background: linear-gradient(135deg, #142540 0%, #244b96 100%);
-  color: #fff;
-  font-size: 1.15rem;
-  font-weight: 750;
+  background: #0d1633;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
+  object-fit: cover;
 }
 .footer-brand-copy { min-width: 0; }
 .footer-brand-title {

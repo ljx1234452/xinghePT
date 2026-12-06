@@ -21,8 +21,8 @@ const { messagesEnabled = true } = defineProps<{
   <header class="customer-header">
     <div class="customer-header-inner">
       <a class="customer-brand" :href="storeHref">
-        <span class="customer-brand-mark" aria-hidden="true">星</span>
-        <span>星河商城</span>
+        <span class="customer-brand-mark" aria-hidden="true"></span>
+        <span class="customer-brand-name">星河商城</span>
       </a>
       <nav class="customer-nav" aria-label="顾客导航" :class="{ 'customer-nav-preview': customerPages === undefined,
         'customer-nav-digital': digitalOnly && customerPages !== undefined }">

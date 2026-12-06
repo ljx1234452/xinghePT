@@ -6,6 +6,7 @@
  */
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import ProductImage from '../ProductImage.vue'
+import xingheLogo from '../assets/brand/xinghe-logo.jpg'
 import { priceRangeLabel, type Product } from './model'
 
 const props = defineProps<{
@@ -29,7 +30,6 @@ const emit = defineEmits<{
 
 const searchText = shallowRef(props.keyword)
 const searchInput = useTemplateRef<HTMLInputElement>('searchInput')
-const shopInitial = computed(() => Array.from(props.shopName)[0] ?? '')
 const searchTerm = computed(() => searchText.value.trim().toLocaleLowerCase('zh-CN'))
 function productCategory(product: Product) {
   return product.productType === 'digital' ? product.categoryName || 'AI 会员' : '常规商品'
@@ -114,12 +114,14 @@ async function clearFilters() {
 <template>
   <div class="public-shop" :class="{ 'has-contact': contactHref }">
     <header class="shop-sign">
-      <div class="shop-emblem" aria-hidden="true">{{ shopInitial }}</div>
+      <div class="shop-emblem" aria-hidden="true">
+        <img :src="xingheLogo" alt="" width="68" height="68" decoding="async" />
+      </div>
       <div class="shop-sign-copy">
         <h1>{{ shopName }}</h1>
         <p class="shop-sign-meta">官方自助选购 · 自动发货 · 订单进度随时可查</p>
       </div>
-      <a v-if="contactHref" class="button secondary shop-contact" :href="contactHref">联系商家</a>
+      <a v-if="contactHref" class="shop-contact" :href="contactHref">联系商家</a>
     </header>
 
     <nav v-if="categories.length" class="catalog-categories" aria-label="商品分类">
@@ -191,60 +193,67 @@ async function clearFilters() {
 </template>
 
 <style scoped>
-.shop-contact { flex-shrink: 0; margin-inline-start: auto; }
+.shop-contact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  min-height: 40px;
+  padding: 0 18px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #f8fbff;
+  font-size: 0.88rem;
+  font-weight: 620;
+  text-decoration: none;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.shop-contact:hover {
+  border-color: rgba(255, 255, 255, 0.48);
+  background: rgba(255, 255, 255, 0.2);
+}
 .public-shop { width: 100%; max-width: 1200px; min-width: 0; margin-inline: auto; }
 .shop-sign {
   position: relative;
   isolation: isolate;
   display: flex;
   align-items: center;
-  gap: clamp(16px, 2.8vw, 29px);
-  min-height: clamp(118px, 16vw, 196px);
-  padding: clamp(20px, 5vw, 56px);
+  gap: clamp(16px, 2.6vw, 26px);
+  min-height: clamp(128px, 16vw, 192px);
+  padding: clamp(22px, 4.2vw, 48px) clamp(20px, 4.5vw, 52px);
   overflow: hidden;
-  border: 1px solid #163769;
-  border-radius: 16px;
-  background: linear-gradient(116deg, #142e59 0%, #1b3b74 60%, #2856a0 100%);
+  border: 1px solid rgba(148, 184, 255, 0.22);
+  border-radius: 18px;
+  background-color: #091224;
+  background-image:
+    linear-gradient(100deg, rgba(8, 15, 32, 0.92) 0%, rgba(11, 21, 44, 0.74) 48%, rgba(11, 21, 44, 0.18) 100%),
+    url('../assets/brand/xinghe-hero-bg.jpg');
+  background-position: left center, right center;
+  background-size: cover, cover;
+  background-repeat: no-repeat;
+  box-shadow: 0 14px 36px rgba(9, 17, 36, 0.16);
   color: #fff;
 }
-.shop-sign::before {
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  background:
-    radial-gradient(circle at 82% 34%, #e1ebffcc 0 1.5px, transparent 2px),
-    radial-gradient(circle at 91% 71%, #e1ebff91 0 1px, transparent 1.8px),
-    radial-gradient(circle at 72% 63%, #e1ebff80 0 1px, transparent 1.8px),
-    radial-gradient(circle at 86% 19%, #e1ebff65 0 1px, transparent 1.8px);
-  content: '';
-}
-.shop-sign::after {
-  position: absolute;
-  z-index: -1;
-  top: 51%;
-  right: -20px;
-  width: clamp(165px, 33vw, 458px);
-  height: 104px;
-  transform: translateY(-50%) rotate(-20deg);
-  border: 1px solid #d8e6ff52;
-  border-radius: 50%;
-  box-shadow: 0 0 0 17px #c5d9ff1b, 0 0 0 34px #c5d9ff12;
-  pointer-events: none;
-  content: '';
-}
 .shop-emblem {
-  display: grid;
+  display: block;
   flex: 0 0 auto;
-  width: clamp(55px, 7vw, 83px);
+  width: clamp(54px, 6.4vw, 74px);
   aspect-ratio: 1;
-  place-items: center;
-  border: 1px solid #fff9;
-  border-radius: 14px;
-  background: #edf3ff;
-  box-shadow: inset 0 0 0 4px #fff;
-  color: #2856bd;
-  font-size: clamp(24px, 3vw, 37px);
-  font-weight: 740;
+  overflow: hidden;
+  border: 1px solid rgba(186, 220, 255, 0.34);
+  border-radius: 16px;
+  background: rgba(12, 22, 46, 0.65);
+  box-shadow: 0 8px 24px rgba(5, 10, 24, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+}
+.shop-emblem img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 .shop-sign-copy { min-width: 0; }
 .shop-sign h1 {
@@ -480,13 +489,18 @@ async function clearFilters() {
 @media (max-width: 720px) {
   .product-card { grid-template-columns: 52px minmax(0, 1fr); gap: 12px; padding: 13px 14px; }
   .catalog-open { display: none; }
-  .shop-sign::after { right: -57px; opacity: .7; }
 }
 @media (max-width: 640px) {
-  .shop-sign { min-height: 76px; padding: 14px 16px; gap: 12px; }
+  .shop-sign {
+    min-height: 92px;
+    padding: 16px;
+    gap: 12px;
+    border-radius: 16px;
+    background-position: left center, 78% center;
+  }
   .shop-sign h1 { font-size: 1.32rem; }
   .shop-sign-meta { font-size: 0.78rem; margin-top: 3px; }
-  .shop-emblem { width: 44px; font-size: 1.25rem; }
+  .shop-emblem { width: 48px; border-radius: 12px; }
   .shop-contact { display: none; }
 }
 </style>

@@ -5,6 +5,7 @@ import PublicShop from '../src/design-p0/PublicShop.vue'
 import StorefrontFooter from '../src/design-p0/StorefrontFooter.vue'
 import StorefrontSupportWidget from '../src/design-p0/StorefrontSupportWidget.vue'
 import DigitalPurchase from '../src/digital/DigitalPurchase.vue'
+import CustomerHeader from '../src/order-design/CustomerHeader.vue'
 import { reply } from './digital-fixtures'
 
 enableAutoUnmount(afterEach)
@@ -78,6 +79,8 @@ it('renders semantic badges and limits featured icons to at most two in-stock it
 
   const cards = wrapper.findAll('.product-card')
   expect(cards).toHaveLength(4)
+  expect(wrapper.get('.shop-emblem img').attributes('src')).toBeTruthy()
+  expect(wrapper.get('.shop-emblem').text()).toBe('')
 
   // Out-of-stock item gets no featured icon and shows out-of-stock badge
   expect(cards[0].find('.product-featured-icon').exists()).toBe(false)
@@ -183,6 +186,7 @@ it('renders factual brand footer and opens policy dialogs without fabricated cla
     props: { shopName: '星河数字店' },
   })
 
+  expect(wrapper.get('img.footer-brand-mark').attributes('src')).toBeTruthy()
   const text = wrapper.text()
   expect(text).toContain('拓行 · 星河商城')
   expect(text).toContain('拓行独立运营 · 全站 HTTPS 加密 · 7×24 自动发货 · 邮箱与凭证查单找回')
@@ -203,4 +207,14 @@ it('renders factual brand footer and opens policy dialogs without fabricated cla
   await buttons[2].trigger('click')
   await flushPromises()
   expect(wrapper.get('dialog.policy-dialog').text()).toContain('售后与发货说明')
+})
+
+it('uses the custom star-river brand graphic in CustomerHeader instead of a single-character box', () => {
+  const wrapper = mount(CustomerHeader, {
+    props: { storeHref: '/live.html#shop/a', customerPages: '/orders.html?shop=a', digitalOnly: true },
+  })
+
+  const logo = wrapper.get('.customer-brand-mark')
+  expect(logo.text()).toBe('')
+  expect(wrapper.get('.customer-brand').text()).toBe('星河商城')
 })

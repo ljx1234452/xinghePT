@@ -24,6 +24,7 @@ import PublicShop from './PublicShop.vue'
 import StorefrontFooter from './StorefrontFooter.vue'
 import StorefrontSupportWidget from './StorefrontSupportWidget.vue'
 import PlatformNoticeModal from '../digital/PlatformNoticeModal.vue'
+import xingheLogo from '../assets/brand/xinghe-logo.jpg'
 import * as api from './live-api'
 import { getCustomerSession, OrderRequestError } from '../order-design/live-api'
 import { defaultQuery, matchesQuery, type ListQuery, type Product, type ProductInput, type ProductPage, type PublicationItem, type PublicationResult } from './model'
@@ -898,7 +899,7 @@ onUnmounted(() => {
   <div class="app" :class="{ 'public-app': isPublic }" @click="onLinkClick">
     <aside v-if="!isPublic" class="sidebar" aria-label="商家导航">
       <a class="brand" :href="listHref">
-        <span class="brand-mark" aria-hidden="true">星</span>
+        <img class="brand-mark" :src="xingheLogo" alt="" width="38" height="38" decoding="async" />
         <span>星河商城 <small>商家工作台</small></span>
       </a>
       <nav v-if="session" class="nav-links" :class="{ 'nav-links-live': live }">
@@ -1027,7 +1028,7 @@ onUnmounted(() => {
           <button v-if="checkingError" type="button" class="button secondary" @click="checkLiveSession">重试</button>
         </section>
         <section v-else-if="!isPublic && !session" class="login-panel">
-          <span class="brand-mark" aria-hidden="true">星</span>
+          <img class="brand-mark" :src="xingheLogo" alt="" width="38" height="38" decoding="async" />
           <h1>商家登录</h1>
           <p v-if="passwordChanged" role="status">密码已更新，请使用新密码登录。</p>
           <p v-if="authMessage" class="auth-message" role="alert">{{ authMessage }}</p>

@@ -52,7 +52,7 @@ h1, h2, h3, p { margin: 0; }
 
 .brand { display: flex; width: fit-content; align-items: center; gap: 11px; padding-inline: 3px; font-size: 16px; font-weight: 700; line-height: 1.35; }
 .brand small { display: block; margin-top: 2px; color: #b3c5e1; font-size: 12px; font-weight: 450; }
-.brand-mark { display: grid; flex: 0 0 auto; width: 38px; height: 38px; place-items: center; border-radius: 9px; background: #3467cb; color: #fff; font-weight: 700; font-size: 19px; }
+.brand-mark { display: block; flex: 0 0 auto; width: 38px; height: 38px; border: 1px solid rgba(148, 184, 255, 0.28); border-radius: 9px; background: #0d1633; object-fit: cover; box-shadow: 0 2px 8px rgba(5, 10, 24, 0.25); }
 .nav-links { display: grid; gap: 5px; margin-top: 34px; }
 .nav-links a {
   position: relative;
