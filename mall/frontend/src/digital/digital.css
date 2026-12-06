@@ -125,3 +125,78 @@
 .buyer-notice-body .digital-actions { margin-top: 1rem; }
 .night-review-note { margin: .65rem 0; padding: .65rem .85rem; border-radius: 8px; background: #fff7e8; color: #714818; font-size: .9rem; }
 .night-review-note p { margin: .25rem 0 0; }
+
+.digital-channel-group { display: grid; gap: .4rem; }
+.digital-channel-title { font-size: .88rem; font-weight: 650; color: var(--digital-ink); }
+.digital-channel-options { display: flex; flex-wrap: wrap; gap: .5rem; }
+.digital-channel-option {
+  position: relative;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-height: 40px;
+  padding: 0 .95rem;
+  border: 1px solid #cbd5e1;
+  border-radius: .55rem;
+  background: #fff;
+  color: #334155;
+  font-size: .9rem;
+  font-weight: 620 !important;
+  cursor: pointer;
+}
+.digital-channel-option input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.digital-channel-option.active {
+  border-color: var(--digital-blue);
+  background: #eef4ff;
+  color: #1e40af;
+}
+.digital-checkout-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem;
+  padding-top: .25rem;
+}
+.digital-channel-chip {
+  padding: .18rem .58rem;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: .8rem;
+  font-weight: 600;
+}
+.digital-submit-row { margin-top: .15rem; }
+.digital-submit-primary {
+  width: 100%;
+  min-height: 48px !important;
+  border-radius: .65rem !important;
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: .01em;
+}
+.digital-fulfillment-facts {
+  display: grid;
+  gap: .5rem;
+  margin: .95rem 0 0;
+  padding: .85rem .95rem;
+  border: 1px solid #e5ecf5;
+  border-radius: .65rem;
+  background: #f8fafc;
+  font-size: .86rem;
+}
+.digital-fact-row {
+  display: grid;
+  grid-template-columns: 4.5rem minmax(0, 1fr);
+  gap: .65rem;
+  align-items: baseline;
+}
+.digital-fact-row dt { color: #64748b; font-weight: 550; }
+.digital-fact-row dd { margin: 0; color: #1e293b; font-weight: 550; overflow-wrap: anywhere; }
+.digital-lookup-link {
+  color: var(--digital-blue);
+  font-weight: 680;
+  text-decoration: none;
+}
+.digital-lookup-link:hover { text-decoration: underline; text-underline-offset: 3px; }

@@ -11,7 +11,7 @@ import MerchantPasswordChange from '../MerchantPasswordChange.vue'
 import ProductEditor from './ProductEditor.vue'
 import MerchantOrders from './MerchantOrders.vue'
 import MerchantDigitalWorkspace from '../digital/MerchantDigitalWorkspace.vue'
-import { orderHref as guestOrderHref } from '../digital/api'
+import { orderHref as guestOrderHref, shopPaymentInfo } from '../digital/api'
 import MerchantAfterSales from './MerchantAfterSales.vue'
 import MerchantAssistant from './MerchantAssistant.vue'
 import MerchantNavIcon from './MerchantNavIcon.vue'
@@ -21,6 +21,8 @@ import { shopAssistantHref } from '../order-design/support'
 import ProductList from './ProductList.vue'
 import ProductPreview from './ProductPreview.vue'
 import PublicShop from './PublicShop.vue'
+import StorefrontFooter from './StorefrontFooter.vue'
+import StorefrontSupportWidget from './StorefrontSupportWidget.vue'
 import PlatformNoticeModal from '../digital/PlatformNoticeModal.vue'
 import * as api from './live-api'
 import { getCustomerSession, OrderRequestError } from '../order-design/live-api'
@@ -113,6 +115,20 @@ const digitalStorefront = computed(() => activeProduct.value?.productType === 'd
   || (publicProducts.value.length > 0 && publicProducts.value.every(product => product.productType === 'digital')))
 const publicDirectory = shallowRef<api.PublicShopSummary[]>()
 const currentPublicShop = computed(() => publicDirectory.value?.find(store => store.id === publicShop.value))
+const publicShopContactWechat = shallowRef('')
+watch(publicShop, (shop, _, onCleanup) => {
+  publicShopContactWechat.value = ''
+  if (!live || !shop) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  void shopPaymentInfo(shop, controller.signal)
+    .then(info => {
+      if (!controller.signal.aborted) publicShopContactWechat.value = info.contactWechat?.trim() ?? ''
+    })
+    .catch(() => {
+      if (!controller.signal.aborted) publicShopContactWechat.value = ''
+    })
+}, { immediate: true })
 const publicFilters = computed(() => readShopFilters(hash.value))
 const missingShop = shallowRef(false)
 const merchantReturnHref = shallowRef('')
@@ -1098,6 +1114,15 @@ onUnmounted(() => {
           </section>
         </template>
       </main>
+      <StorefrontFooter v-if="isPublic && currentPublicShop && !missingShop" :shop-name="currentPublicShop.name" />
+      <StorefrontSupportWidget
+        v-if="isPublic && currentPublicShop && !missingShop && route.kind === 'shop'"
+        :shop-name="currentPublicShop.name"
+        :contact-wechat="publicShopContactWechat"
+        :contact-href="live ? (route.id ? shopAssistantHref(route.shop, 'product', route.id) : shopAssistantHref(route.shop)) : undefined"
+        :order-query-href="guestOrderHref(undefined, route.shop)"
+        :has-sticky-buy-bar="Boolean(route.id && activeProduct?.productType === 'digital')"
+      />
     </div>
 
     <MerchantPasswordChange v-if="passwordDialogOpen && session && liveSession && !isPublic" :session="liveSession" dialog

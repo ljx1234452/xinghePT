@@ -5,12 +5,17 @@ import { getCustomerSession, type CustomerSession } from '../order-design/live-a
 import type { ProductVariant } from '../design-p0/model'
 import { readRoute, readShopFilters, shopHref } from '../design-p0/routes'
 import { buyerFields, channelNames, message, newGuestToken, newRequestId, orderHref, paymentInfo, placeOrder,
-  type BuyerOrder, type PaymentChannel, type PaymentInfo } from './api'
+  type BuyerOrder, type DeliveryMode, type PaymentChannel, type PaymentInfo } from './api'
 import { rememberRecentOrder, rememberedToken } from './guest-orders'
 import { isNightReviewTime, nightReviewMessage, useNightReviewTime } from './platform-notice'
 import DigitalOrderView from './DigitalOrderView.vue'
 
-const props = defineProps<{ shop: string; productId: string; variant?: ProductVariant }>()
+const props = defineProps<{
+  shop: string
+  productId: string
+  variant?: ProductVariant
+  deliveryMode?: DeliveryMode
+}>()
 const night = useNightReviewTime()
 const confirmation = useTemplateRef<HTMLDialogElement>('confirmation')
 const purchaseForm = useTemplateRef<HTMLFormElement>('purchaseForm')
@@ -25,6 +30,17 @@ const inputs = reactive<Record<string, string>>({})
 const placed = shallowRef<{ order: BuyerOrder; token?: string }>()
 const fields = computed(() => buyerFields(props.variant?.buyerFieldsJson))
 const recharge = computed(() => props.variant?.deliveryKind === 'direct_recharge')
+const effectiveDeliveryMode = computed(() => props.variant?.deliveryMode ?? props.deliveryMode)
+const deliveryMethodLabel = computed(() => {
+  const kind = recharge.value ? '官方直充' : '卡密 / 成品账号'
+  const mode = effectiveDeliveryMode.value === 'manual' ? '人工发货' : '自动发货'
+  return `${kind} · ${mode}`
+})
+const deliveryEtaLabel = computed(() => {
+  if (night.value) return '夜间时段按核款提示时间处理'
+  return effectiveDeliveryMode.value === 'manual' ? '核款确认后由店主人工发货' : '核款确认后系统自动发货'
+})
+const lookupHref = computed(() => orderHref(undefined, props.shop))
 const channels = computed(() => {
   const result: PaymentChannel[] = []
   if (payment.value?.wechatEnabled) result.push('wechat_qr')
@@ -247,13 +263,45 @@ async function createOrder(selectedChannel: PaymentChannel, explicitGuest = fals
         <label v-if="!single">数量
           <input v-model.number="quantity" type="number" inputmode="numeric" min="1" :max="maximum" required />
         </label>
-        <p class="digital-purchase-total">应付 <strong>{{ formatPrice(total) }}</strong></p>
+        <div v-if="channels.length > 1" class="digital-channel-group" role="radiogroup" aria-label="选择付款方式">
+          <span class="digital-channel-title">付款方式</span>
+          <div class="digital-channel-options">
+            <label v-for="entry in channels" :key="entry" class="digital-channel-option" :class="{ active: channelSelection === entry }">
+              <input v-model="channelSelection" type="radio" name="digital-payment-channel" :value="entry" />
+              <span>{{ channelNames[entry] }}</span>
+            </label>
+          </div>
+        </div>
+        <div class="digital-checkout-summary">
+          <p class="digital-purchase-total">实付 <strong>{{ formatPrice(total) }}</strong></p>
+          <span class="digital-channel-chip">{{ channelNames[channelSelection] }}</span>
+        </div>
         <p v-if="night" class="night-review-note">{{ nightReviewMessage }}</p>
-        <div class="digital-actions">
-          <button v-for="entry in channels" :key="entry" class="button primary" type="submit" :value="entry">{{ channelNames[entry] }}</button>
+        <div class="digital-actions digital-submit-row">
+          <button class="button primary digital-submit-primary" type="submit" :value="channelSelection">
+            {{ busy ? '正在创建订单…' : `立即支付 ${formatPrice(total)}（${channelNames[channelSelection]}）` }}
+          </button>
         </div>
       </fieldset>
     </form>
+    <dl class="digital-fulfillment-facts" aria-label="交付与售后说明">
+      <div class="digital-fact-row">
+        <dt>交付方式</dt>
+        <dd>{{ deliveryMethodLabel }}</dd>
+      </div>
+      <div class="digital-fact-row">
+        <dt>预计时效</dt>
+        <dd>{{ deliveryEtaLabel }}</dd>
+      </div>
+      <div v-if="payment?.paymentNotice?.trim()" class="digital-fact-row">
+        <dt>店铺提示</dt>
+        <dd>{{ payment.paymentNotice.trim() }}</dd>
+      </div>
+      <div class="digital-fact-row">
+        <dt>异常查单</dt>
+        <dd><a class="digital-lookup-link" :href="lookupHref">前往查单与售后中心 ›</a></dd>
+      </div>
+    </dl>
     <dialog ref="confirmation" class="buyer-notice-dialog" aria-labelledby="night-confirm-title"
       @cancel="cancelConfirmation" @click.self="cancelConfirmation">
       <div class="buyer-notice-body">

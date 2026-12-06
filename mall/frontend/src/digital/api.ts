@@ -141,6 +141,10 @@ export function paymentInfo(shop: string, productId: string, variantId: string, 
   return request<PaymentInfo>(`/api/public/shops/${encodeURIComponent(shop)}/payment-info?${query}`, { signal })
 }
 
+export function shopPaymentInfo(shop: string, signal?: AbortSignal) {
+  return request<PaymentInfo>(`/api/public/shops/${encodeURIComponent(shop)}/payment-info`, { signal })
+}
+
 export type PaymentIssue = 'invalid' | 'network' | 'failed' | 'debited'
 export const paymentIssueNames: Record<PaymentIssue, string> = {
   invalid: '收款码失效', network: '二维码加载失败／网络超时',

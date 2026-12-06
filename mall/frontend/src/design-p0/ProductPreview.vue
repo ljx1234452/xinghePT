@@ -84,7 +84,19 @@ const imageAlt = computed(() => [
 ].filter(Boolean).join(' '))
 const stockLabel = computed(() => {
   if (activeStock.value <= 0) return '暂时缺货 · 12小时内补货'
-  return merchant ? `有货 · 库存 ${activeStock.value.toLocaleString('zh-CN')} 件` : '有货'
+  if (merchant) return `有货 · 库存 ${activeStock.value.toLocaleString('zh-CN')} 件`
+  if (activeStock.value <= 5) return '库存 即将售罄'
+  if (activeStock.value <= 30) return '库存 充足'
+  return '库存 非常多'
+})
+const digitalDeliveryKindLabel = computed(() => {
+  if (!isDigital.value) return ''
+  return activeVariant.value?.deliveryKind === 'direct_recharge' ? '官方直充' : '成品账号'
+})
+const digitalDeliveryModeLabel = computed(() => {
+  if (!isDigital.value) return ''
+  const mode = activeVariant.value?.deliveryMode ?? product.deliveryMode
+  return mode === 'manual' ? '人工发货' : '自动发货'
 })
 const description = computed(() => product.description.trim())
 const parsedGuide = computed(() => parseDigitalGuide(product.usageGuide))
@@ -209,13 +221,19 @@ async function copyLink() {
               <p class="detail-price">{{ formatPrice(activePrice) }}</p>
               <p class="detail-stock" :class="{ 'detail-stock-empty': activeStock <= 0 }">{{ stockLabel }}</p>
             </div>
-            <p v-if="isDigital && (activeVariant?.warrantyTag || product.warrantyTag)" class="digital-warranty">
-              {{ activeVariant?.warrantyTag || product.warrantyTag }}
-            </p>
+            <div v-if="isDigital" class="detail-trust-pills">
+              <span v-if="digitalDeliveryKindLabel" class="detail-pill detail-pill-kind">{{ digitalDeliveryKindLabel }}</span>
+              <span v-if="digitalDeliveryModeLabel" class="detail-pill" :class="digitalDeliveryModeLabel === '人工发货' ? 'detail-pill-manual' : 'detail-pill-auto'">
+                {{ digitalDeliveryModeLabel }}
+              </span>
+              <span v-if="activeVariant?.warrantyTag || product.warrantyTag" class="detail-pill detail-pill-warranty">
+                {{ activeVariant?.warrantyTag || product.warrantyTag }}
+              </span>
+            </div>
           </div>
 
           <fieldset v-if="variants.length" class="detail-variants">
-            <legend>款式</legend>
+            <legend>选择规格</legend>
             <div class="detail-variant-options">
               <label v-for="variant in variants" :key="variant.key" class="detail-variant-option">
                 <input
@@ -226,6 +244,7 @@ async function copyLink() {
                   @change="selectedVariant = variant.key"
                 >
                 <span class="detail-variant-name">{{ variant.name }}</span>
+                <span class="detail-variant-price">{{ formatPrice(variant.priceCents) }}</span>
                 <span v-if="variant.badgeText" class="digital-warranty">{{ variant.badgeText }}</span>
                 <span v-if="variant.stock <= 0" class="detail-variant-stock">缺货</span>
               </label>
@@ -233,7 +252,13 @@ async function copyLink() {
           </fieldset>
 
           <div v-if="!merchant && isDigital && purchaseShop" ref="digitalPurchase" class="digital-checkout-anchor digital-hero-purchase">
-            <DigitalPurchase :key="product.id" :shop="purchaseShop" :product-id="product.id" :variant="activeVariant" />
+            <DigitalPurchase
+              :key="product.id"
+              :shop="purchaseShop"
+              :product-id="product.id"
+              :variant="activeVariant"
+              :delivery-mode="activeVariant?.deliveryMode ?? product.deliveryMode"
+            />
             <a class="preview-back" :href="shopAssistantHref(purchaseShop, 'product', product.id)">联系商家</a>
           </div>
         </div>
@@ -261,6 +286,7 @@ async function copyLink() {
           </section>
         </div>
         <div v-if="!merchant && isDigital && purchaseShop" v-show="purchaseAboveViewport" class="detail-actions digital-buybar">
+          <span class="digital-buybar-price">{{ formatPrice(activePrice) }}</span>
           <button type="button" class="button primary" :disabled="!activeStock"
             @click="digitalPurchase?.scrollIntoView({ block: 'start' })">{{ activeStock ? '立即购买' : '暂时缺货' }}</button>
         </div>
@@ -319,12 +345,55 @@ async function copyLink() {
 
 <style scoped>
 .preview-page { max-width: 75rem; margin-inline: auto; }
-.digital-warranty { color: #254d8d; font-size: .88rem; margin: .25rem 0; }
+.digital-warranty { color: #254d8d; font-size: .82rem; font-weight: 600; margin: 0; }
+.detail-trust-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: .55rem;
+}
+.detail-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: .76rem;
+  font-weight: 620;
+  line-height: 1.45;
+}
+.detail-pill-kind { background: #fefce8; color: #854d0e; }
+.detail-pill-auto { background: #dcfce7; color: #166534; }
+.detail-pill-manual { background: #eff6ff; color: #1d4ed8; }
+.detail-pill-warranty { background: #f5f3ff; color: #5b21b6; }
+.detail-variant-price {
+  color: #92400e;
+  font-size: .84rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
 .digital-buybar { display: none; }
+.digital-buybar-price {
+  flex: 0 0 auto;
+  color: #b45309;
+  font-size: 1.2rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
 @media (max-width: 640px) {
-  .public-detail:has(.digital-buybar) { padding-bottom: 4.2rem; }
-  .digital-buybar { display: flex; position: fixed; z-index: 3; inset: auto 0 0; padding: .5rem 1rem max(.5rem, env(safe-area-inset-bottom)); background: #fff; border-top: 1px solid #d9e3f0; }
-  .digital-buybar button { width: 100%; }
+  .public-detail:has(.digital-buybar) { padding-bottom: 4.5rem; }
+  .digital-buybar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: fixed;
+    z-index: 6;
+    inset: auto 0 0;
+    padding: .55rem 1rem max(.55rem, env(safe-area-inset-bottom));
+    background: #fff;
+    border-top: 1px solid #d9e3f0;
+    box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.06);
+  }
+  .digital-buybar button { flex: 1; }
 }
 .preview-toolbar {
   display: flex;
@@ -632,20 +701,33 @@ async function copyLink() {
 @media (max-width: 640px) {
   .public-detail .preview-detail.digital-detail {
     display: grid;
-    grid-template: "photo information" auto / 84px minmax(0, 1fr);
-    gap: 12px;
-    padding: 12px;
+    grid-template: "photo information" auto / 88px minmax(0, 1fr);
+    gap: 14px 12px;
+    padding: 14px;
   }
   .public-detail .preview-detail.digital-no-image { grid-template: "information" auto / minmax(0, 1fr); }
   .public-detail .digital-detail .detail-information { display: contents; }
-  .public-detail .digital-detail .hero-cover { width: 84px; height: 84px; aspect-ratio: 1; }
+  .public-detail .digital-detail .hero-cover {
+    width: 88px;
+    height: 88px;
+    aspect-ratio: 1;
+    padding: 6px;
+    border-radius: 14px;
+    border-color: #e6edf7;
+    background: #f8fafc;
+  }
   .public-detail .digital-detail .detail-summary { grid-area: information; min-width: 0; }
-  .public-detail .digital-detail .detail-name { font-size: 1.12rem; }
-  .public-detail .digital-detail .detail-pricing { margin-top: .35rem; gap: .35rem; }
-  .public-detail .digital-detail .detail-price { font-size: 1.35rem; }
+  .public-detail .digital-detail .detail-name { font-size: 1.1rem; line-height: 1.35; }
+  .public-detail .digital-detail .detail-pricing { margin-top: .38rem; gap: .4rem .55rem; }
+  .public-detail .digital-detail .detail-price { font-size: 1.45rem; }
   .public-detail .digital-detail :is(.detail-variants, .digital-hero-purchase, .digital-supplement) {
     grid-area: auto / 1 / auto / -1;
     margin-top: 0;
+  }
+  .public-detail .digital-detail .detail-variants { padding-top: .2rem; }
+  .public-detail .digital-detail .detail-variant-option {
+    flex: 1 1 calc(50% - .3rem);
+    justify-content: space-between;
   }
   .public-detail .digital-hero-purchase { scroll-margin-top: calc(var(--customer-header-height) + 8px); }
 }

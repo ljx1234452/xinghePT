@@ -56,6 +56,48 @@ function formatWarrantyBadge(tag?: string) {
   return label && !['是', '否', '无'].includes(label) ? label : ''
 }
 
+const leadingEmojiPattern = /^[\p{Extended_Pictographic}\u2600-\u27BF]/u
+
+/** 仅对店内前 1~2 款有货主推商品克制点缀单个 🔥 或 ✨，避免堆砌表情 */
+const featuredMarkers = computed(() => {
+  const markers = new Map<string, string>()
+  const icons = ['🔥', '✨']
+  let assigned = 0
+  for (const product of props.products) {
+    if (assigned >= icons.length) break
+    if (product.stock <= 0) continue
+    if (!leadingEmojiPattern.test(product.name.trim())) {
+      markers.set(product.id, icons[assigned])
+      assigned++
+    }
+  }
+  return markers
+})
+
+function stockBadge(stock: number) {
+  if (stock <= 0) return { label: '暂时缺货', tone: 'badge-stock-out' }
+  if (stock <= 5) return { label: '库存 即将售罄', tone: 'badge-stock-low' }
+  if (stock <= 30) return { label: '库存 充足', tone: 'badge-stock-ok' }
+  return { label: '库存 非常多', tone: 'badge-stock-abundant' }
+}
+
+/** 严格基于已有后端字段推导交付形态徽章（款式 deliveryKind 优先，否则回退数字商品分类名） */
+function fulfillmentKindBadge(product: Product) {
+  if (product.productType !== 'digital') return ''
+  const kinds = [...new Set((product.variants ?? []).map(variant => variant.deliveryKind).filter(Boolean))]
+  if (kinds.length === 1) return kinds[0] === 'direct_recharge' ? '官方充值' : '成品账号'
+  if (kinds.length > 1) return '充值 / 账号'
+  const categoryName = product.categoryName?.trim()
+  if (categoryName && categoryName !== formatWarrantyBadge(product.warrantyTag)) return categoryName
+  return ''
+}
+
+function showAutoDeliveryBadge(product: Product) {
+  if (product.productType !== 'digital') return false
+  if (product.deliveryMode === 'manual') return false
+  return !formatWarrantyBadge(product.warrantyTag).includes('自动发货')
+}
+
 function updateStock(event: Event) {
   emit('stock', (event.target as HTMLInputElement).checked)
 }
@@ -73,7 +115,10 @@ async function clearFilters() {
   <div class="public-shop" :class="{ 'has-contact': contactHref }">
     <header class="shop-sign">
       <div class="shop-emblem" aria-hidden="true">{{ shopInitial }}</div>
-      <h1>{{ shopName }}</h1>
+      <div class="shop-sign-copy">
+        <h1>{{ shopName }}</h1>
+        <p class="shop-sign-meta">官方自助选购 · 自动发货 · 订单进度随时可查</p>
+      </div>
       <a v-if="contactHref" class="button secondary shop-contact" :href="contactHref">联系商家</a>
     </header>
 
@@ -119,28 +164,29 @@ async function clearFilters() {
               <ProductImage :src="product.imageUrl" loading="lazy" />
             </span>
             <span class="product-meta">
-              <span class="product-name">{{ product.name }}</span>
+              <span class="product-name">
+                <span v-if="featuredMarkers.get(product.id)" class="product-featured-icon" aria-hidden="true">{{ featuredMarkers.get(product.id) }}</span>
+                <span>{{ product.name }}</span>
+              </span>
               <span class="product-badges">
                 <strong class="badge badge-price">{{ priceRangeLabel(product) }}</strong>
-                <span class="badge" :class="{ 'badge-in-stock': product.stock > 0 }">
-                  {{ product.stock > 0 ? '有货' : '暂时缺货' }}
+                <span class="badge" :class="stockBadge(product.stock).tone">
+                  {{ stockBadge(product.stock).label }}
                 </span>
-                <span v-if="product.stock <= 0" class="badge badge-restock">12小时内补货</span>
+                <span v-if="product.stock <= 0" class="badge badge-restock">补货中</span>
+                <span v-if="fulfillmentKindBadge(product)" class="badge badge-kind">{{ fulfillmentKindBadge(product) }}</span>
                 <template v-if="product.productType === 'digital'">
                   <span v-if="product.deliveryMode === 'manual'" class="badge badge-manual">人工发货</span>
-                  <span v-else-if="(!product.deliveryMode || product.deliveryMode === 'upstream_api' || product.deliveryMode === 'local_pool' || product.deliveryMode === 'local_then_upstream') && !formatWarrantyBadge(product.warrantyTag).includes('自动发货')"
-                    class="badge badge-automatic">自动发货</span>
+                  <span v-else-if="showAutoDeliveryBadge(product)" class="badge badge-automatic">自动发货</span>
                 </template>
-                <span v-if="formatWarrantyBadge(product.warrantyTag)" class="badge badge-warranty">{{ product.warrantyTag?.trim() }}</span>
+                <span v-if="formatWarrantyBadge(product.warrantyTag)" class="badge badge-warranty">{{ formatWarrantyBadge(product.warrantyTag) }}</span>
               </span>
             </span>
-            <span class="catalog-open">查看详情</span>
+            <span class="catalog-open" aria-hidden="true">详情 ›</span>
           </a>
         </li>
       </ul>
     </section>
-
-    <a v-if="contactHref" class="floating-contact" :href="contactHref">在线客服</a>
   </div>
 </template>
 
@@ -200,13 +246,20 @@ async function clearFilters() {
   font-size: clamp(24px, 3vw, 37px);
   font-weight: 740;
 }
+.shop-sign-copy { min-width: 0; }
 .shop-sign h1 {
   margin: 0;
   color: inherit;
-  font-size: clamp(1.75rem, 2.9vw, 2.5rem);
+  font-size: clamp(1.65rem, 2.8vw, 2.35rem);
   font-weight: 750;
-  line-height: 1.17;
+  line-height: 1.2;
   overflow-wrap: anywhere;
+}
+.shop-sign-meta {
+  margin: 6px 0 0;
+  color: rgba(235, 243, 255, 0.86);
+  font-size: 0.875rem;
+  font-weight: 500;
 }
 
 .catalog-categories {
@@ -338,36 +391,43 @@ async function clearFilters() {
 .public-product-item { min-width: 0; }
 .product-card {
   display: grid;
-  grid-template-columns: 60px minmax(0, 1fr) auto;
+  grid-template-columns: 58px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   height: 100%;
-  padding: 12px 14px;
-  border: 1px solid #e5eaf3;
+  padding: 14px 16px;
+  border: 1px solid #e6ebf2;
   border-radius: 14px;
   background: #fff;
-  color: var(--ink, #142540);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  color: #111827;
   text-decoration: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
-.product-card:hover { border-color: #aabfdf; }
+.product-card:hover {
+  border-color: #bfd0ea;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.06);
+}
 .product-card:focus-visible { outline-offset: 2px; }
 .product-media {
   display: block;
   width: 100%;
   aspect-ratio: 1;
+  padding: 4px;
   overflow: hidden;
+  border: 1px solid #eef2f7;
   border-radius: 12px;
-  background: #eff3f9;
+  background: #f8fafc;
 }
-.product-media :deep(.product-image) { object-fit: contain; }
-.product-media :deep(.product-image-fallback) { display: grid; place-items: center; background: #eff3f9; }
+.product-media :deep(.product-image) { object-fit: contain; border-radius: 8px; }
+.product-media :deep(.product-image-fallback) { display: grid; place-items: center; background: #f1f5f9; border-radius: 8px; }
 .product-media :deep(.product-image-fallback::before) {
-  width: clamp(29px, 8.4%, 38px);
+  width: clamp(26px, 48%, 34px);
   aspect-ratio: 4 / 3;
-  border: 1.5px solid #8ba5c9;
+  border: 1.5px solid #94a3b8;
   border-radius: 5px;
-  background: radial-gradient(circle at 32% 31%, #8ba5c9 0 2px, transparent 2.4px),
-    linear-gradient(143deg, transparent 49%, #d2e0f2 50% 72%, transparent 73%);
+  background: radial-gradient(circle at 32% 31%, #94a3b8 0 2px, transparent 2.4px),
+    linear-gradient(143deg, transparent 49%, #cbd5e1 50% 72%, transparent 73%);
   content: '';
 }
 .product-meta { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -376,59 +436,57 @@ async function clearFilters() {
   overflow: hidden;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  font-size: .95rem;
-  font-weight: 650;
-  line-height: 1.45;
+  color: #111827;
+  font-size: 0.96rem;
+  font-weight: 660;
+  line-height: 1.42;
   overflow-wrap: anywhere;
 }
+.product-featured-icon { margin-inline-end: 4px; }
 .product-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .badge {
+  display: inline-flex;
+  align-items: center;
   max-width: 100%;
-  padding: 3px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   background: #f1f5f9;
   color: #475569;
-  font-size: .75rem;
+  font-size: 0.74rem;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.badge-price { background: #fff4ed; color: #ac390c; font-weight: 750; font-variant-numeric: tabular-nums; }
-.badge-in-stock { background: #ecfdf5; color: #166534; }
-.badge-restock { background: #eff6ff; color: #1d4ed8; }
-.badge-automatic { background: #eefbf3; color: #166534; }
-.badge-manual { background: #eff6ff; color: #1d4ed8; }
-.badge-warranty { background: #fefce8; color: #854d0e; }
-.catalog-open { color: #50617b; font-size: .84rem; }
-.public-shop.has-contact { padding-bottom: calc(68px + env(safe-area-inset-bottom)); }
-.floating-contact {
-  position: fixed;
-  z-index: 2;
-  right: max(16px, env(safe-area-inset-right));
-  bottom: max(18px, env(safe-area-inset-bottom));
-  padding: 12px 18px;
-  border-radius: 999px;
-  background: #111827;
-  box-shadow: 0 8px 24px #0f172a33;
-  color: #fff;
-  font-size: .9rem;
-  font-weight: 650;
-  text-decoration: none;
+.badge-price {
+  background: #fef3c7;
+  color: #92400e;
+  font-weight: 740;
+  font-variant-numeric: tabular-nums;
 }
+.badge-stock-abundant,
+.badge-stock-ok { background: #f1f5f9; color: #475569; }
+.badge-stock-low { background: #fff7ed; color: #b45309; }
+.badge-stock-out { background: #fef2f2; color: #991b1b; }
+.badge-restock { background: #eff6ff; color: #1d4ed8; }
+.badge-kind { background: #fefce8; color: #854d0e; }
+.badge-automatic { background: #dcfce7; color: #166534; }
+.badge-manual { background: #eff6ff; color: #1d4ed8; }
+.badge-warranty { background: #f5f3ff; color: #5b21b6; }
+.catalog-open { color: #64748b; font-size: 0.84rem; font-weight: 550; white-space: nowrap; }
 @media (min-width: 960px) {
   .catalog-toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 26rem); align-items: center; }
-  .public-product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .public-product-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 }
 @media (max-width: 720px) {
-  .product-card { grid-template-columns: 52px minmax(0, 1fr); gap: 10px; }
+  .product-card { grid-template-columns: 52px minmax(0, 1fr); gap: 12px; padding: 13px 14px; }
   .catalog-open { display: none; }
   .shop-sign::after { right: -57px; opacity: .7; }
 }
 @media (max-width: 640px) {
-  .shop-sign { min-height: 72px; padding: 12px 16px; gap: 12px; }
-  .shop-sign h1 { font-size: 1.35rem; }
+  .shop-sign { min-height: 76px; padding: 14px 16px; gap: 12px; }
+  .shop-sign h1 { font-size: 1.32rem; }
+  .shop-sign-meta { font-size: 0.78rem; margin-top: 3px; }
   .shop-emblem { width: 44px; font-size: 1.25rem; }
   .shop-contact { display: none; }
-  .floating-contact { padding: 9px 14px; font-size: .84rem; }
 }
 </style>
