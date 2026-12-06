@@ -1,6 +1,6 @@
 <script setup lang="ts">
-/** B 端商家工作台侧边栏导航图标组件（商品/订单/售后/人工客服/智能客服/店铺橱窗） */
-defineProps<{ name: 'products' | 'orders' | 'after-sales' | 'support' | 'assistant' | 'storefront' }>()
+/** B 端商家工作台侧边栏导航图标组件（商品/订单/售后/监控中台/人工客服/智能客服/店铺橱窗） */
+defineProps<{ name: 'products' | 'orders' | 'after-sales' | 'monitor' | 'support' | 'assistant' | 'storefront' }>()
 </script>
 
 <template>
@@ -18,6 +18,10 @@ defineProps<{ name: 'products' | 'orders' | 'after-sales' | 'support' | 'assista
       <g v-else-if="name === 'after-sales'">
         <path d="M4 11a8 8 0 1 1 2.3 6.7M4 6.5V11h4.5" />
         <path d="m9.6 12.5 1.6 1.6 3.3-3.3" />
+      </g>
+      <g v-else-if="name === 'monitor'">
+        <rect x="3.5" y="4.5" width="17" height="12.5" rx="2" fill="currentColor" fill-opacity=".12" />
+        <path d="M7 11h2.4l1.5-2.8 2.2 5.2 1.5-2.4H17M9 20h6m-3-3v3" />
       </g>
       <g v-else-if="name === 'support'">
         <path d="M4 13v-1a8 8 0 0 1 16 0v1m0 4v.5a3 3 0 0 1-3 3h-3" />

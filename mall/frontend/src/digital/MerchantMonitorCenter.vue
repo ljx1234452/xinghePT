@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, shallowRef } from 'vue'
 import type { MerchantSession } from '../product-api'
 import { merchant } from './api'
+import './digital.css'
 
 const props = defineProps<{ session: MerchantSession }>()
 
@@ -88,6 +89,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <div class="digital-workspace">
   <section class="digital-panel monitor-section">
     <header class="digital-section-heading">
       <div>
@@ -147,7 +149,7 @@ onUnmounted(() => {
           <span class="monitor-pill" :class="item.severity">{{ item.severity === 'critical' ? '紧急' : '提醒' }}</span>
           <p>{{ item.detail }}</p>
         </div>
-        <a v-if="item.route !== 'digital/monitor'" class="monitor-link" :href="'#' + item.route">打开处理</a>
+        <a v-if="item.route !== 'digital/monitor' && item.route !== 'monitor'" class="monitor-link" :href="'#' + item.route">打开处理</a>
       </li>
     </ul>
     <details v-if="resolvedAlerts.length" class="digital-operation">
@@ -178,6 +180,7 @@ onUnmounted(() => {
       </li>
     </ul>
   </section>
+  </div>
 </template>
 
 <style scoped>

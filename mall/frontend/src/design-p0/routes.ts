@@ -12,7 +12,8 @@ export type Route = { kind: 'list' | 'new' } | { kind: 'edit' | 'preview'; id: s
   | { kind: 'after-sales'; id?: string }
   | { kind: 'support' }
   | { kind: 'assistant' }
-  | { kind: 'digital'; tab: 'orders' | 'settings' | 'cards' | 'monitor'; number?: string }
+  | { kind: 'monitor' }
+  | { kind: 'digital'; tab: 'orders' | 'settings' | 'cards'; number?: string }
 
 export interface ShopFilters { keyword: string; inStock: boolean; category?: string }
 
@@ -65,8 +66,10 @@ export function readRoute(hash: string): { route: Route; query: ListQuery } {
   if (section === 'orders' && !action && !rest.length) {
     return { route: { kind: 'orders', number: decodeSegment(id) || undefined }, query }
   }
+  if (section === 'monitor' && !id) return { route: { kind: 'monitor' }, query }
   if (section === 'digital' && !rest.length) {
-    const tab = id === 'settings' || id === 'cards' || id === 'monitor' ? id : 'orders'
+    if (id === 'monitor' && !action) return { route: { kind: 'monitor' }, query }
+    const tab = id === 'settings' || id === 'cards' ? id : 'orders'
     return { route: { kind: 'digital', tab, number: tab === 'orders' ? decodeSegment(action) || undefined : undefined }, query }
   }
   if (section === 'after-sales' && !action && !rest.length) {
@@ -128,6 +131,7 @@ export function routeHref(route: Route, query: ListQuery = defaultQuery) {
   switch (route.kind) {
     case 'shop': return shopHref(route.shop, route.id)
     case 'orders': return ordersHref(route.number)
+    case 'monitor': return '#monitor'
     case 'digital': return '#digital/' + route.tab + (route.number ? '/' + encodeURIComponent(route.number) : '')
     case 'after-sales': return afterSalesHref(route.id)
     case 'support': return '#support'

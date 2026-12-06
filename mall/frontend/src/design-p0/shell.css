@@ -189,6 +189,7 @@ h1, h2, h3, p { margin: 0; }
   .brand { grid-column: 1; grid-row: 1; padding: 0; font-size: 15px; }
   .brand-mark { width: 33px; height: 33px; font-size: 17px; }
   .nav-links { grid-column: 1 / -1; grid-row: 2; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin: 0; }
+  .nav-links-live { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
   .nav-links a { height: 45px; justify-content: center; gap: 6px; padding: 0 2px; font-size: 13px; }
   .account { grid-column: 2; grid-row: 1; justify-self: end; max-width: 100%; margin: 0; padding: 0; border: 0; text-align: right; }
   .account > .shop-mark { display: none; }
